@@ -22,7 +22,7 @@ Third-party material bundled with or derived by the app:
   site/themes.json), https://hc-watchtower.so7o.app (Apache License 2.0).
   License text: `apps/music-player-local/assets/licenses/hc-watchtower-LICENSE.txt`.
   Base24 schemes derive from tinted-theming/schemes (MIT); Omarchy palettes from
-  Omarchy (MIT), https://github.com/basecamp/omarchy.
+  Omarchy (MIT), https://github.com/basecamp/omarchy (now omacom/omarchy).
 - **Omarchy wallpapers** — background images from Omarchy v4.5.0
   (themes/<slug>/backgrounds/*, MIT License), downscaled to 1280 px JPEG and
   bundled under `Contents/Resources/omarchy/` and

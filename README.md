@@ -133,7 +133,7 @@ themes.omarchy.org via `curl`/`git`.
 
 ## Tech
 
-Blood · `ui.app` · AVFoundation · whisper.cpp + ffmpeg · SQLite (bsqlite) ·
+Blood · `ui.app` · AVFoundation · whisper.cpp + bundled ggml model (afconvert audio decode; ffmpeg for source builds) · SQLite (bsqlite) ·
 [Lucide](https://lucide.dev) icons · [BloodUI](https://blood-ui.com) component
 vocabulary · [hc-watchtower](https://jan.so7o.dev) palettes and Omarchy
 wallpapers.
