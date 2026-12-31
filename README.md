@@ -10,6 +10,8 @@ By [Jan So7o](https://jan.so7o.dev).
 
 ![So7o Music — themes, wallpaper, now playing and synced lyrics](assets/screenshot.png)
 
+<img src="assets/screenshot-compact.png" width="380" alt="So7o Music compact view — 400 pt single-pane with tabs, now playing, synced lyrics and audio visualization">
+
 > This repository is the public release mirror of the player. It contains only
 > the macOS app (`apps/music-player-local`) and the shared media/lyrics/cache
 > core it needs (`apps/music-player-core`).
@@ -31,7 +33,20 @@ By [Jan So7o](https://jan.so7o.dev).
   Loved (plus Recent / Album order in those views); now-playing artist and album links open
   their song lists with a Back button; hover tooltips sit next to the hovered control.
 - **Stats** — Settings shows total plays, listening time, unique tracks played, most
-  played tracks and top artists (with scanned folders and database sizes).
+  played tracks and top artists (with scanned folders and database sizes). A play counts
+  only after listening to a track for over a minute.
+- **Reset center** — Settings → Reset: a two-step checklist clears selected app data
+  (Playback stats, Lyrics cache, Songs & library, Playlists, Themes, Wallpapers &
+  backgrounds, or Everything). Audio files are never deleted; Liked Songs stays and is
+  protected from deletion.
+- **Audio visualization** — optional live strip at the bottom of the now-playing/lyrics
+  pane (Settings → Now playing), synced to the song: Wave, Bars, Pulse, VU meter; click
+  it to cycle types and None.
+- **Random theme / wallpaper on song change** — toggle in the Themes and Wallpaper tabs.
+- **Compact view + menu bar** — hide to the menu bar (chevron in the sidebar brand row);
+  clicking the menu-bar music note opens a 400 pt compact single-pane view with tabs
+  Lyrics, Playlists, Library, Theme, Settings, About. **Full view** returns to the
+  three-pane layout; right-click the note for Show Compact View / Show Full View / Quit.
 - **Auto-transcribed, editable lyrics** — whisper.cpp runs locally on first
   play when nothing is cached; synced lyrics highlight word by word. A sidecar
   `.lrc` next to the audio or the SQLite cache can supply lyrics; the pencil
@@ -68,8 +83,8 @@ lyric-transcription model:
 
 | Release | Bundled model | DMG / ZIP | Best for |
 |---|---|---|---|
-| **v0.1.0** (Standard) | `ggml-base.en-q5_1` (~60 MB) | `So7o-Music-0.1.0.dmg` / `.zip` | smaller download, faster transcription |
-| **v0.1.0-better-lyrics** (Better Lyrics) | `ggml-small.en-q5_1` (~190 MB) | `So7o-Music-0.1.0-BetterLyrics.dmg` / `.zip` | noticeably better lyric accuracy on music |
+| **v0.2.0** (Standard) | `ggml-base.en-q5_1` (~60 MB) | `So7o-Music-0.2.0.dmg` / `.zip` | smaller download, faster transcription |
+| **v0.2.0-better-lyrics** (Better Lyrics) | `ggml-small.en-q5_1` (~190 MB) | `So7o-Music-0.2.0-BetterLyrics.dmg` / `.zip` | noticeably better lyric accuracy on music |
 
 Download either variant's `.dmg` from
 [Releases](https://github.com/jan5o7o/so7o-music-player/releases), open it and drag

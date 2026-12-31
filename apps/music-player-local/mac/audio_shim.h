@@ -19,4 +19,13 @@ void blood_audio_seek_secs(int64_t h, double secs);
 void blood_audio_set_volume(int64_t h, double vol);
 int32_t blood_audio_is_playing(int64_t h);
 int32_t blood_audio_did_finish(int64_t h);
+/* Audio visualization: cached 8-band spectrum + overall level, synced to the playhead. */
+int32_t blood_audio_update_spectrum(int64_t h);
+double blood_audio_band(int64_t h, int32_t index);
+double blood_audio_level(int64_t h);
+
+/* Menu-bar status item (opaque handle; events are polled on the main thread). */
+int64_t blood_menubar_create(void);
+void blood_menubar_destroy(int64_t h);
+int32_t blood_menubar_take_event(int64_t h);
 #endif

@@ -21,6 +21,15 @@ extern service Audio {
     fn volume(h: i64, vol: f64) = "blood_audio_set_volume"
     fn is_playing(h: i64) -> i32 = "blood_audio_is_playing"
     fn did_finish(h: i64) -> i32 = "blood_audio_did_finish"
+    fn update_spectrum(h: i64) -> i32 = "blood_audio_update_spectrum"
+    fn band(h: i64, i: i32) -> f64 = "blood_audio_band"
+    fn level(h: i64) -> f64 = "blood_audio_level"
+}
+
+extern service Menubar {
+    fn create() -> i64 = "blood_menubar_create"
+    fn destroy(h: i64) = "blood_menubar_destroy"
+    fn take_event(h: i64) -> i32 = "blood_menubar_take_event"
 }
 
 @derive(Eq, Show)
@@ -91,6 +100,19 @@ enum Msg {
     AddToClose
     RemoveFromPlaylist(u64)
     RetryLyrics
+    ToggleRandTheme
+    ToggleRandWallpaper
+    ToggleResetCat(u64)
+    ResetAsk
+    ResetCancel
+    ResetNow
+    EnterCompact
+    ExitCompact
+    SetCompactTab(u64)
+    HideToMenuBar
+    MenuBarTick
+    ToggleVizOn
+    CycleVizKind
 }
 
 struct ViewPos {
@@ -201,10 +223,34 @@ struct PlayerState {
     editing_lyrics: bool = false
     edit_lines: Vec<str> = []
     edit_key: str = ""
+    // options: randomise theme/wallpaper on each track change
+    rand_theme: bool = false
+    rand_wallpaper: bool = false
+    // playback counting: a play counts only after > 60 s actually listened
+    play_accum_ms: u64 = 0
+    play_counted: bool = false
+    // Settings reset checklist
+    reset_sel: u64 = 0
+    reset_confirm: bool = false
+    // compact single-pane view + menu-bar mode
+    compact_mode: bool = false
+    compact_tab: u64 = 0
+    menubar_hidden: bool = false
+    menubar_handle: i64 = 0
+    window_compact_applied: bool = false
+    // audio visualization (0 wave, 1 bars, 2 pulse, 3 VU meter)
+    viz_on: bool = false
+    viz_kind: u64 = 1
+    viz_bands: Vec<f32> = []
+    viz_level: f32 = 0.0
+    viz_phase: f32 = 0.0
 }
 
 /// How many track rows are rendered in one slice of the custom scrolling list, how
 /// many fit at once (for clamping the wheel), and the wheel step in rows.
+priv const LIKED_NAME: str = "Liked Songs"
+priv const PLAY_COUNT_MS: u64 = 60_000u64
+
 priv const TRACK_ROWS_RENDER: u64 = 16u64
 priv const TRACK_WINDOW_ROWS: u64 = 13u64
 priv const TRACK_WHEEL_STEP: u64 = 4u64
@@ -386,27 +432,40 @@ priv fn reveal_current(mut s: PlayerState) {
     clamp_list_top(mut s)
 }
 
-/// True when the track at `path` is in the default "Loved" playlist.
+/// True when the track at `path` is in the default "Liked Songs" playlist.
 priv fn is_loved(s: PlayerState, path: str) -> bool {
     if path.len() == 0 { return false }
     for pl in s.playlists {
-        if pl.name == "Loved" && playlist_has(pl, path) { return true }
+        if pl.name == LIKED_NAME && playlist_has(pl, path) { return true }
     }
     false
 }
 
-/// Finds (or creates and saves) the default "Loved" playlist; returns its index.
+/// Finds (or creates and saves) the default "Liked Songs" playlist; returns its
+/// index. Renames a legacy "Loved" playlist in place so existing hearts survive.
 priv fn ensure_loved_playlist(mut s: PlayerState) -> u64 needs { std.sys.Env, std.sys.Fs } {
     for i in 0..s.playlists.len() {
-        if s.playlists[i].name == "Loved" { return i }
+        if s.playlists[i].name == LIKED_NAME { return i }
+    }
+    for i in 0..s.playlists.len() {
+        if s.playlists[i].name == "Loved" {
+            s.playlists[i].name = LIKED_NAME
+            save_playlists(s.playlists.view_of())
+            return i
+        }
     }
     let paths: Vec<str> = []
-    s.playlists.push(Playlist { name: "Loved", paths: move paths })
+    s.playlists.push(Playlist { name: LIKED_NAME, paths: move paths })
     save_playlists(s.playlists.view_of())
     s.playlists.len() - 1u64
 }
 
-/// Toggles track `idx` in the default Loved playlist.
+/// True when playlist `pi` is the protected default Liked Songs playlist.
+priv fn is_liked_playlist(s: PlayerState, pi: u64) -> bool {
+    pi < s.playlists.len() && s.playlists[pi].name == LIKED_NAME
+}
+
+/// Toggles track `idx` in the default Liked Songs playlist.
 priv fn toggle_loved_at(mut s: PlayerState, cur: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
     if cur >= s.tracks.len() { return }
     let path = local_path(s.tracks[cur])
@@ -417,10 +476,10 @@ priv fn toggle_loved_at(mut s: PlayerState, cur: u64) needs { std.sys.Clock, std
         let kept: Vec<str> = []
         for p in s.playlists[pi].paths { if p != path { kept.push(p.clone()) } }
         s.playlists[pi].paths = move kept
-        s.status = "Removed \"$title\" from Loved."
+        s.status = "Removed \"$title\" from Liked Songs."
     } else {
         s.playlists[pi].paths.push(path.clone())
-        s.status = "Added \"$title\" to Loved."
+        s.status = "Added \"$title\" to Liked Songs."
     }
     save_playlists(s.playlists.view_of())
     if s.playlist_open && s.playlist_sel == pi { refresh(mut s) }
@@ -450,6 +509,105 @@ priv fn record_play_start(mut s: PlayerState, idx: u64) needs { std.sys.Clock, s
     if path.len() == 0 { return }
     let now_secs = std.time.wall_ns() / 1_000_000_000i64
     record_play(path, now_secs, tr.title, tr.artist, tr.album)
+}
+
+/// True once a track has been listened to for strictly over a minute, the point
+/// at which a playback session counts as a play.
+priv fn play_counts_at(ms: u64) -> bool {
+    ms > PLAY_COUNT_MS
+}
+
+/// Counts the current track as played once it has been listened to for over a
+/// minute (`PLAY_COUNT_MS`); skipping or playing less than that does not count.
+priv fn count_current_play(mut s: PlayerState) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if s.play_counted { return }
+    s.play_counted = true
+    match s.current {
+        .Some(c) => {
+            record_play_start(mut s, c)
+            s.stats_plays = load_play_stats()
+        }
+        .None => {}
+    }
+}
+
+/// A pseudo-random index in `0..n` from the wall clock (no extra capability needed).
+priv fn rand_pick(n: u64) -> u64 {
+    if n == 0u64 { return 0u64 }
+    (std.perf.now_ns() / 1_000_000u64) % n
+}
+
+/// If enabled in Themes / Wallpaper, switches to a random theme and/or random
+/// background for the active theme whenever a new track starts playing.
+priv fn randomize_on_track_change(mut s: PlayerState) needs { std.sys.Env, std.sys.Fs } {
+    if s.rand_theme {
+        let total = theme_total(s)
+        if total > 1u64 {
+            let mut_pick = rand_pick(total)
+            if mut_pick == s.theme { mut_pick = (mut_pick + 1u64) % total }
+            let tid = id_of(s, mut_pick)
+            s.theme = mut_pick
+            if tid.len() > 0 { save_theme_id(tid) }
+            s.bg_dirty = true
+        }
+    }
+    if s.rand_wallpaper {
+        let theme_n = bg_count_for_theme(s, s.theme)
+        let user_n = s.user_bgs.len()
+        let total = 5u64 + theme_n + user_n
+        if total > 0u64 {
+            let pick = rand_pick(total)
+            if pick < 5u64 {
+                let stem = DEFAULT_BGS[pick].clone()
+                s.use_builtin_bg = stem.clone()
+                save_use_builtin_bg(stem)
+                s.use_user_bg = ""
+                save_use_user_bg("")
+                s.no_bg = false
+                save_no_bg(false)
+                s.bg_dirty = true
+            } else if pick < 5u64 + theme_n {
+                let k = pick - 5u64
+                s.no_bg = false
+                save_no_bg(false)
+                s.use_builtin_bg = ""
+                save_use_builtin_bg("")
+                s.use_user_bg = ""
+                save_use_user_bg("")
+                if s.theme >= THEME_COUNT {
+                    let p = s.theme - THEME_COUNT
+                    if p < s.pulled.len() && k < s.pulled[p].backgrounds.len() {
+                        s.pulled[p].bg = k
+                        let stem = s.pulled[p].backgrounds[k].clone()
+                        let dir = s.pulled[p].dir.clone()
+                        save_pulled_bg(dir, stem)
+                        s.bg_dirty = true
+                    }
+                } else if s.theme >= THEME_OMARCHY_START && s.theme < THEME_OMARCHY_START + THEME_OMARCHY_COUNT {
+                    let ix = s.theme - THEME_OMARCHY_START
+                    if ix < s.builtin_bgs.len() && k < s.builtin_bgs[ix].stems.len() {
+                        s.builtin_bgs[ix].sel = k
+                        let stem = s.builtin_bgs[ix].stems[k].clone()
+                        let slug = s.builtin_bgs[ix].slug.clone()
+                        save_theme_bg_sel(slug, stem)
+                        s.bg_dirty = true
+                    }
+                }
+            } else {
+                let k = pick - 5u64 - theme_n
+                if k < s.user_bgs.len() {
+                    let stem = s.user_bgs[k].clone()
+                    s.use_user_bg = stem.clone()
+                    save_use_user_bg(stem)
+                    s.use_builtin_bg = ""
+                    save_use_builtin_bg("")
+                    s.no_bg = false
+                    save_no_bg(false)
+                    s.bg_dirty = true
+                }
+            }
+        }
+    }
 }
 
 /// Five built-in backgrounds available on every theme (`assets/backgrounds/`).
@@ -798,11 +956,13 @@ priv fn start_track(mut s: PlayerState, idx: u64, autoplay: bool) needs { Audio 
     s.pos = 0.0
     s.dur = 0.0
     s.status = ""
+    s.play_accum_ms = 0u64
+    s.play_counted = false
 }
 
 /// Play track `idx` (toggling when it is already current) and ensure its lyrics.
 priv fn play_track(mut s: PlayerState, idx: u64) -> bool
-    needs { Audio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { Audio, std.sys.Env, std.sys.Fs, std.sys.Process }
 {
     if idx >= s.tracks.len() { return false }
     let same = match s.current { .Some(c) => c == idx, .None => false }
@@ -819,8 +979,7 @@ priv fn play_track(mut s: PlayerState, idx: u64) -> bool
     }
     flush_listen(mut s)
     start_track(mut s, idx, true)
-    record_play_start(mut s, idx)
-    s.stats_plays = load_play_stats()
+    randomize_on_track_change(mut s)
     reveal_current(mut s)
     return ensure_lyrics(mut s, idx)
 }
@@ -1120,10 +1279,10 @@ priv fn track_row(
             text_trim: .Cap,
         }))
         // Loved heart column (clickable, accent when in the Loved playlist).
-        v.col("love", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }, |mut v| {
-            row_icon(mut v, "hbtn", "heart", if loved { "Remove from Loved" } else { "Add to Loved" }, t,
+        v.col("love", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }, |mut v| {
+            row_icon(mut v, "hbtn", "heart", if loved { "Remove from Liked Songs" } else { "Add to Liked Songs" }, t,
                 if loved { t.accent } else { t.faint }, .ToggleLovedAt(track_idx))
-            tip_on(mut v, if loved { "Loved — click to remove" } else { "Click to add to Loved" })
+            tip_on(mut v, if loved { "Liked — click to remove" } else { "Click to add to Liked Songs" })
         })
         // Fixed-width lyrics/transcribing slot so Plays and Loved columns never shift.
         v.col("mark", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center }, |mut v| {
@@ -1447,7 +1606,7 @@ priv fn pull_poll(dir: str) -> PullPoll needs { std.sys.Fs } {
 /// Compact-mode sidebar trigger (shadcn-style PanelLeft button). Shown in every view's
 /// header when the window is narrow enough that the sidebar auto-collapses.
 priv fn sidebar_toggle(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
-    if v.width() < 940.0 {
+    if !s.compact_mode && v.width() < 940.0 {
         icon_button(mut v, "sidebar_toggle", "panel-left", if s.sidebar_open { "Hide sidebar" } else { "Show sidebar" }, .Outline, t, .ToggleSidebar)
         tip_on(mut v, if s.sidebar_open { "Hide the sidebar" } else { "Show the sidebar" })
     }
@@ -1462,11 +1621,13 @@ priv fn draw_sidebar(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme, opaque: b
     })
     v.col("side", ui.Box { style: panel_st, w: .Fixed { pt: 232.0 }, h: .Fill, gap: 6.0 }) { mut v =>
         // Brand
-        v.row("brand", ui.Box { align: .Center, gap: 7.0, h: .Hug, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+        v.row("brand", ui.Box { align: .Center, gap: 5.0, h: .Hug, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
             icon(mut v, "logo", "music-2", 18.0, t.accent)
-            v.text("name", "So7o Music", v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD), color: .Some(t.text) }))
+            v.text("name", "So7o Music", v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.text) }))
             v.space()
             badge(mut v, "local", "LOCAL", t.panel, t.muted, t.border)
+            row_icon(mut v, "side_bar_btn", "chevron-down", "Hide to menu bar", t, t.muted, .HideToMenuBar)
+            tip_on(mut v, "Hide So7o Music to the menu bar; click the music note there to open the compact view")
         }
         button_wide_icon(mut v, "open_folder", "Open folder", "folder-open", .Outline, t, .OpenFolder)
         tip_on(mut v, "Choose a folder to scan recursively into your library")
@@ -1652,14 +1813,16 @@ priv fn bg_user_row(mut v: ui.View<Msg>, key: str, label: str, selected: bool, t
 /// Center-pane Theme picker: background blending/selection, marketplace pull,
 /// then the default, curated, Omarchy and pulled theme lists.
 priv fn draw_themes(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
-    let title_st = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let title_pt: f32 = if s.compact_mode { 18.0 } else { 22.0 }
+    let title_st = v.style(ui.Style { font: ui.Font.sized(title_pt, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
     let sec_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(t.muted) })
     let hint_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
     let grp_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let lbl_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), color: .Some(t.muted), text_trim: .Cap })
-    let center_bg = if bg_visible(s) { t.bg.with_alpha(blend_center(s)) } else { t.bg }
-    let center_st = v.style(ui.Style { bg: .Some(center_bg), pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 12.0 } })
+    let center_bg = if s.compact_mode { t.bg.with_alpha(0.0) } else if bg_visible(s) { t.bg.with_alpha(blend_center(s)) } else { t.bg }
+    let cpad = if s.compact_mode { ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 8.0 } } else { ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 12.0 } }
+    let center_st = v.style(ui.Style { bg: .Some(center_bg), pad: cpad })
     v.col("themes", ui.Box { style: center_st, w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
         v.row("th_head", ui.Box { w: .Fill, h: .Hug, align: .End, gap: 10.0 }) { mut v =>
             sidebar_toggle(mut v, s, t)
@@ -1667,7 +1830,9 @@ priv fn draw_themes(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
                 v.text("th_title", "Themes", title_st)
                 v.text("th_sub", "${theme_total(s)} themes  ·  Blood, Curated, Omarchy, Pulled", sub_st)
             }
-            button_icon(mut v, "th_done", "Done", "check", .Outline, t, .CloseThemes)
+            if !s.compact_mode {
+                button_icon(mut v, "th_done", "Done", "check", .Outline, t, .CloseThemes)
+            }
         }
         let subtab_labels = ["Themes", "Wallpaper"]
         segmented(mut v, "th_subtabs", subtab_labels, s.themes_subtab, 196.0, t, |i| .SetThemesSubtab(i))
@@ -1675,6 +1840,9 @@ priv fn draw_themes(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
         if s.themes_subtab == 0u64 {
             let tab_names = ["Blood", "Curated", "Omarchy", "Pulled (${s.pulled.len()})"]
             tab_bar(mut v, "th_tabs", tab_names, s.theme_tab, t, |i| .SetThemeTab(i))
+            checkbox(mut v, "rand_theme", "Random theme on song change", s.rand_theme, t, .ToggleRandTheme)
+            tip_on(mut v, "Switch to a random theme whenever a new song starts")
+            
             let page_key = "th_page_${s.theme_tab}"
             v.scroll(page_key, ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
                 match s.theme_tab {
@@ -1748,6 +1916,8 @@ priv fn draw_themes(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
                     v.space()
                     checkbox(mut v, "adapt_bg", "Adapt to theme", s.adapt_bg, t, .ToggleAdaptBg)
                 }
+                checkbox(mut v, "rand_wallpaper", "Random wallpaper on song change", s.rand_wallpaper, t, .ToggleRandWallpaper)
+                tip_on(mut v, "Pick a random wallpaper from the active theme, defaults and your uploads whenever a new song starts")
                 let bg_panel_st = v.style(ui.Style {
                     bg: .Some(if bg_visible(s) { t.bg.with_alpha(alpha_cap(blend_center(s) + 0.14)) } else { t.panel.with_alpha(0.55) })
                     border_w: 1.0
@@ -1892,13 +2062,15 @@ priv fn panel_style(mut v: ui.View<Msg>, t: AppTheme, translucent: bool, center_
 
 /// Settings view: library counts, scanned folders, storage sizes and DB paths.
 priv fn draw_settings(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
-    let title_st = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let title_pt: f32 = if s.compact_mode { 18.0 } else { 22.0 }
+    let title_st = v.style(ui.Style { font: ui.Font.sized(title_pt, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
     let head_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let hint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
-    let center_bg = if bg_visible(s) { t.bg.with_alpha(blend_center(s)) } else { t.bg }
-    let center_st = v.style(ui.Style { bg: .Some(center_bg), pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 12.0 } })
-    let tr = bg_visible(s)
+    let center_bg = if s.compact_mode { t.bg.with_alpha(0.0) } else if bg_visible(s) { t.bg.with_alpha(blend_center(s)) } else { t.bg }
+    let cpad = if s.compact_mode { ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 8.0 } } else { ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 12.0 } }
+    let center_st = v.style(ui.Style { bg: .Some(center_bg), pad: cpad })
+    let tr = if s.compact_mode { false } else { bg_visible(s) }
     let ca = blend_center(s)
     v.col("settings", ui.Box { style: center_st, w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
         v.row("set_head", ui.Box { w: .Fill, h: .Hug, align: .End, gap: 10.0 }) { mut v =>
@@ -1907,12 +2079,18 @@ priv fn draw_settings(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
                 v.text("set_title", "Settings", title_st)
                 v.text("set_sub", "Library, scanned folders and local storage on this Mac", sub_st)
             }
-            button_icon(mut v, "set_done", "Done", "check", .Outline, t, .ClosePanel)
+            if !s.compact_mode {
+                button_icon(mut v, "set_done", "Done", "check", .Outline, t, .ClosePanel)
+            }
         }
         v.scroll("set_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
             let card = panel_style(mut v, t, tr, ca)
             v.col("set_library", ui.Box { style: card, w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
-                v.text("lib_h", "Library", head_st)
+                v.row("lib_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.text_box("lib_h", "Library", .Fill, .Hug, head_st)
+                    button_sized(mut v, "lib_open", "Open folder", .Outline, .Sm, t, .OpenFolder)
+                    tip_on(mut v, "Choose a folder to scan recursively into your library")
+                }
                 kv_row(mut v, "lib_tracks", "Tracks in library", "${s.tracks.len()}", t)
                 kv_row(mut v, "lib_folders", "Scanned folders", "${s.stats_folders.len()}", t)
                 kv_row(mut v, "lib_playlists", "Playlists", "${s.playlists.len()}", t)
@@ -2025,6 +2203,245 @@ priv fn draw_settings(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
                 kv_row(mut v, "stor_bgs", "Backgrounds", "${s.user_bgs.len()} uploaded  ·  5 default", t)
                 kv_row(mut v, "stor_pulled", "Pulled themes", "${s.pulled.len()}", t)
             }
+            let card_v = panel_style(mut v, t, tr, ca)
+            v.col("set_viz", ui.Box { style: card_v, w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                v.text("viz_h", "Now playing", head_st)
+                checkbox(mut v, "viz_check", "Show audio visualization", s.viz_on, t, .ToggleVizOn)
+                tip_on(mut v, "Show a live audio visualization at the bottom of the now-playing pane")
+                v.text_box("viz_hint", "Current: ${viz_kind_label(s.viz_kind)} — click the visualization to cycle Wave, Bars, Pulse, VU meter and None. Turn it back on here.", .Fill, .Hug, hint_st)
+            }
+            draw_reset_card(mut v, s, t, tr, ca)
+        }
+    }
+}
+
+/// True when reset category bit `k` is selected in the Settings checklist.
+priv fn reset_has(s: PlayerState, k: u64) -> bool {
+    (s.reset_sel & (1u64 << k)) != 0u64
+}
+
+priv const RESET_LABELS: [str; 7] = [
+    "Playback stats",
+    "Lyrics cache",
+    "Songs & library",
+    "Playlists",
+    "Themes",
+    "Wallpapers & backgrounds",
+    "Everything",
+]
+
+priv fn rm_file_quiet(path: str) needs { std.sys.Fs } {
+    if path.len() == 0 { return }
+    if std.sys.Fs.exists(path) ?? false {
+        let _: Option<()> = try { std.sys.Fs.remove(path)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    }
+}
+
+priv fn rm_tree_quiet(path: str) needs { std.sys.Fs } {
+    if path.len() == 0 { return }
+    if std.sys.Fs.exists(path) ?? false {
+        let _: Option<()> = try { std.sys.Fs.remove_tree(path)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    }
+}
+
+/// Deletes every wallpaper setting file (`bg-*.txt`) from the config directory.
+priv fn delete_bg_configs() needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return }
+    let dir = "$home/.config/so7o-music"
+    let entries: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => Option.None }
+    match entries {
+        .Some(list) => {
+            for e in list {
+                if !e.hidden && e.name.starts_with("bg-") {
+                    rm_file_quiet("$dir/${e.name}")
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+/// First-launch default theme: Blood Dark / Blood Light following the macOS appearance.
+priv fn default_theme_index() -> u64 needs { std.sys.Env, std.sys.Process } {
+    if system_is_dark() {
+        match theme_index("blood-dark") { .Some(i) => i, .None => 0u64 }
+    } else {
+        match theme_index("blood-light") { .Some(i) => i, .None => 1u64 }
+    }
+}
+
+priv fn stop_audio_for_reset(mut s: PlayerState) needs { Audio } {
+    if s.h != 0 { Audio.pause(s.h) }
+    s.playing = false
+    s.current = .None
+    s.pos = 0.0
+    s.dur = 0.0
+    s.lyrics = []
+    s.lyrics_for = ""
+    s.lyrics_source = ""
+    s.lyrics_status = ""
+    s.stt_dir = ""
+    s.stt_key = ""
+    s.stt_polls = 0
+    s.session_ms = 0u64
+    s.play_accum_ms = 0u64
+    s.play_counted = false
+}
+
+/// Detail line shown in the second confirmation step for reset category `k`.
+priv fn reset_detail(s: PlayerState, k: u64) -> str {
+    match k {
+        0 => "${s.stats_total_plays} plays  ·  ${fmt_duration(s.stats_total_ms)} listening time",
+        1 => "${s.stats_lyric_count} cached lyric tracks  ·  pending/old STT jobs",
+        2 => "${s.tracks.len()} tracks  ·  ${s.stats_folders.len()} scanned folders",
+        3 => "${s.playlists.len()} playlists (Liked Songs is kept, emptied)",
+        4 => "${s.pulled.len()} pulled themes  ·  saved theme choice",
+        5 => "${s.user_bgs.len()} uploaded backgrounds  ·  opacity / adapt / selections",
+        6 => "All of the above, plus the remembered folder and app options",
+        _ => ""
+    }
+}
+
+/// Executes the selected reset categories (`bits`). Never touches audio files.
+priv fn apply_reset_categories(mut s: PlayerState, bits: u64) needs { Audio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let all = (bits & 64u64) != 0u64
+    let home = std.sys.Env.var("HOME") ?? ""
+    if (bits & 1u64) != 0u64 || all {
+        clear_play_stats()
+        s.stats_plays = []
+        s.session_ms = 0u64
+        s.play_accum_ms = 0u64
+        s.play_counted = false
+    }
+    if (bits & 2u64) != 0u64 || all {
+        rm_file_quiet(music_player.cache_file())
+        if home.len() > 0 { rm_tree_quiet("$home/.cache/so7o-music/stt") }
+        s.lyrics = []
+        s.lyrics_ready = []
+        s.lyrics_for = ""
+        s.lyrics_source = ""
+        s.lyrics_status = ""
+        s.stt_dir = ""
+        s.stt_key = ""
+        s.stt_polls = 0
+        s.editing_lyrics = false
+        s.edit_lines = []
+        s.edit_key = ""
+    }
+    if (bits & 4u64) != 0u64 || all {
+        stop_audio_for_reset(mut s)
+        clear_library()
+        s.tracks = []
+        s.visible = []
+        s.groups = []
+        s.current = .None
+        s.folder = ""
+        s.drill_kind = 0
+        s.drill_key = ""
+        s.playlist_open = false
+        s.playlist_sel = 0
+        s.history = []
+        s.query = ""
+        s.recent_heads = []
+        s.list_top = 0
+    }
+    if (bits & 8u64) != 0u64 || all {
+        rm_file_quiet(playlists_file())
+        s.playlists = []
+        s.playlist_open = false
+        s.playlist_sel = 0
+        s.new_pl_open = false
+        s.new_pl_name = ""
+        ensure_loved_playlist(mut s)
+    }
+    if (bits & 16u64) != 0u64 || all {
+        rm_tree_quiet(pulled_root())
+        delete_flag("theme.txt")
+        s.pulled = []
+        s.theme = default_theme_index()
+        s.theme_tab = 0
+        s.themes_subtab = 0
+        s.bg_dirty = true
+    }
+    if (bits & 32u64) != 0u64 || all {
+        rm_tree_quiet(user_bg_root())
+        delete_bg_configs()
+        s.user_bgs = []
+        s.use_user_bg = ""
+        s.use_builtin_bg = ""
+        s.no_bg = false
+        s.adapt_bg = false
+        s.bg_opacity = load_bg_opacity()
+        s.builtin_bgs = load_builtin_bgs()
+        s.bg_dirty = true
+    }
+    if all {
+        rm_file_quiet(last_folder_file())
+        delete_flag("random-theme.txt")
+        delete_flag("random-wallpaper.txt")
+        s.rand_theme = false
+        s.rand_wallpaper = false
+        s.status = "All app data reset. Choose a folder to start fresh."
+    } else {
+        let names = ""
+        for k in 0..6u64 {
+            if (bits & (1u64 << k)) != 0u64 {
+                if names.len() > 0 { names.push(", ") }
+                names.push(RESET_LABELS[k])
+            }
+        }
+        s.status = "Reset: $names."
+    }
+    if s.playlist_open && s.playlist_sel >= s.playlists.len() { s.playlist_open = false }
+    refresh(mut s)
+    refresh_stats(mut s)
+    s.reset_sel = 0u64
+    s.reset_confirm = false
+}
+
+/// Reset card at the bottom of Settings: two-step checklist → confirmation.
+priv fn draw_reset_card(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme, tr: bool, ca: f32) {
+    let head_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let card = panel_style(mut v, t, tr, ca)
+    v.col("set_reset", ui.Box { style: card, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.text("reset_h", "Reset", head_st)
+        if !s.reset_confirm {
+            v.text_box("reset_hint", "Choose what to clear. Audio files are never deleted. Liked Songs is always kept.", .Fill, .Hug, hint_st)
+            for k in 0..6u64 {
+                checkbox(mut v, "rst_$k", RESET_LABELS[k], reset_has(s, k), t, .ToggleResetCat(k))
+            }
+            checkbox(mut v, "rst_6", RESET_LABELS[6].clone(), reset_has(s, 6), t, .ToggleResetCat(6))
+            v.row("reset_act", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                button_sized(mut v, "reset_ask", "Reset selected...", .Destructive, .Sm, t, .ResetAsk)
+                if s.reset_sel == 0u64 {
+                    v.text_box("reset_none", "Nothing selected", .Fill, .Hug, hint_st)
+                }
+            }
+        } else {
+            v.text_box("reset_ch", "Reset the selected app data?", .Fill, .Hug, head_st)
+            for k in 0..6u64 {
+                if reset_has(s, k) {
+                    v.row("rst_sum_$k", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        icon(mut v, "ic", "trash-2", 12.0, t.destructive)
+                        v.text_box("l", RESET_LABELS[k].clone(), .Fixed { pt: 150.0 }, .Hug, v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Left), color: .Some(t.text), text_trim: .Cap }))
+                        v.text_box("d", reset_detail(s, k), .Fill, .Hug, hint_st)
+                    }
+                }
+            }
+            if reset_has(s, 6) {
+                v.row("rst_sum_6", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    icon(mut v, "ic", "trash-2", 12.0, t.destructive)
+                    v.text_box("l", RESET_LABELS[6].clone(), .Fixed { pt: 150.0 }, .Hug, v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Left), color: .Some(t.text), text_trim: .Cap }))
+                    v.text_box("d", reset_detail(s, 6), .Fill, .Hug, hint_st)
+                }
+            }
+            v.text_box("reset_warn", "Audio files are never modified or deleted. This cannot be undone.", .Fill, .Hug, hint_st)
+            v.row("reset_confirm_btns", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                button_sized(mut v, "reset_cancel", "Cancel", .Outline, .Sm, t, .ResetCancel)
+                button_sized(mut v, "reset_now", "Reset now", .Destructive, .Sm, t, .ResetNow)
+            }
         }
     }
 }
@@ -2035,18 +2452,21 @@ priv fn draw_about(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
     let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
     let head_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let body_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
-    let center_bg = if bg_visible(s) { t.bg.with_alpha(blend_center(s)) } else { t.bg }
-    let center_st = v.style(ui.Style { bg: .Some(center_bg), pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 12.0 } })
-    let tr = bg_visible(s)
+    let center_bg = if s.compact_mode { t.bg.with_alpha(0.0) } else if bg_visible(s) { t.bg.with_alpha(blend_center(s)) } else { t.bg }
+    let cpad = if s.compact_mode { ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 8.0 } } else { ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 12.0 } }
+    let center_st = v.style(ui.Style { bg: .Some(center_bg), pad: cpad })
+    let tr = if s.compact_mode { false } else { bg_visible(s) }
     let ca = blend_center(s)
     v.col("about", ui.Box { style: center_st, w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
         v.row("about_head", ui.Box { w: .Fill, h: .Hug, align: .End, gap: 10.0 }) { mut v =>
             sidebar_toggle(mut v, s, t)
             v.col("about_titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                v.text("about_title", "About", v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(t.text) }))
-                v.text("about_sub", "So7o Music  ·  version 0.1.0  ·  local edition", sub_st)
+                v.text("about_title", "About", v.style(ui.Style { font: ui.Font.sized(if s.compact_mode { 18.0 } else { 22.0 }, ui.FACE_SEMIBOLD), color: .Some(t.text) }))
+                v.text("about_sub", "So7o Music  ·  version 0.2.0  ·  local edition", sub_st)
             }
-            button_icon(mut v, "about_done", "Done", "check", .Outline, t, .ClosePanel)
+            if !s.compact_mode {
+                button_icon(mut v, "about_done", "Done", "check", .Outline, t, .ClosePanel)
+            }
         }
         v.scroll("about_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
             let card0 = panel_style(mut v, t, tr, ca)
@@ -2129,7 +2549,7 @@ priv fn draw_center(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
                 v.text_box("vtitle", clip_str(view_title, 44), .Fill, .Hug, title_st)
                 v.text("vcount", count_line, sub_st)
             }
-            if s.playlist_open {
+            if s.playlist_open && !is_liked_playlist(s, s.playlist_sel) {
                 icon_button(mut v, "pl_del", "trash-2", "Delete playlist", .Ghost, t, .DeletePlaylist)
                 tip_on(mut v, "Delete this playlist")
             }
@@ -2159,7 +2579,7 @@ priv fn draw_center(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
             if sort_album { sort_labels.push("Album"); sort_kinds.push(4u64) }
             sort_labels.push("Title"); sort_kinds.push(0u64)
             sort_labels.push("Plays"); sort_kinds.push(1u64)
-            sort_labels.push("Loved"); sort_kinds.push(2u64)
+            sort_labels.push("Liked"); sort_kinds.push(2u64)
             let sort_choice: u64 = 0
             for si in 0..sort_kinds.len() {
                 if sort_kinds[si] == cur_sort { sort_choice = si }
@@ -2326,16 +2746,16 @@ priv fn draw_center(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
                         }))
                     })
                     tip_on(mut v, "Sort by number of plays")
-                    v.col("h_loved", ui.Box { style: hdr_btn_st, w: .Fixed { pt: 38.0 }, h: .Hug, align: .Center }, |mut v| {
+                    v.col("h_loved", ui.Box { style: hdr_btn_st, w: .Fixed { pt: 44.0 }, h: .Hug, align: .Center }, |mut v| {
                         v.on_click(.SortBy(2u64))
-                        v.describe_click_label("Sort by loved")
-                        v.text("t", "Loved", v.style(ui.Style {
+                        v.describe_click_label("Sort by liked")
+                        v.text("t", "Liked", v.style(ui.Style {
                             font: ui.Font.aligned(10.5, ui.FACE_SEMIBOLD, .Center),
                             color: .Some(t.muted),
                             text_trim: .Cap,
                         }))
                     })
-                    tip_on(mut v, "Sort by Loved")
+                    tip_on(mut v, "Sort by Liked")
                     v.col("h_mark", ui.Box { w: .Fixed { pt: 16.0 }, h: .Hug }, |mut _v| {})
                     v.col("h_act", ui.Box { w: .Fixed { pt: 24.0 }, h: .Hug }, |mut _v| {})
                 }
@@ -2472,7 +2892,7 @@ priv fn draw_now_playing(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
     let cur_path = local_path(tr)
     let loved = is_loved(s, cur_path)
     v.row("transport", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
-        transport_btn(mut v, "love", "heart", if loved { "Remove from Loved" } else { "Add to Loved" }, if loved { t.accent } else { t.muted }, t, .ToggleLoved)
+        transport_btn(mut v, "love", "heart", if loved { "Remove from Liked Songs" } else { "Add to Liked Songs" }, if loved { t.accent } else { t.muted }, t, .ToggleLoved)
         transport_btn(mut v, "shuf", "shuffle", "Shuffle", if s.shuffle { t.accent } else { t.muted }, t, .ToggleShuffle)
         transport_btn(mut v, "prev", "skip-back", "Previous track", t.text, t, .Prev)
         play_circle(mut v, "play", s.playing, t, .Toggle)
@@ -2543,7 +2963,8 @@ priv fn draw_lyrics(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
     let cur_key = match s.current { .Some(i) => if i < s.tracks.len() { local_path(s.tracks[i]) } else { "" }, .None => "" }
     let transcribing = cur_key.len() > 0 && s.stt_dir.len() > 0 && s.stt_key == cur_key
     let editing = s.editing_lyrics && cur_key.len() > 0 && s.edit_key == cur_key
-    v.col("lyrics", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+    let lyr_clip = v.style(ui.Style { clip_children: true })
+    v.col("lyrics", ui.Box { style: lyr_clip, w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
         v.row("lyr_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             v.text("lyr_title", if editing { "Edit lyrics" } else { "Lyrics" }, head_st)
             if s.lyrics_source.len() > 0 && !editing {
@@ -2611,7 +3032,8 @@ priv fn draw_lyrics(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
                 .Some(a) => if a > 3 { a - 3 } else { 0 }
                 .None => 0
             }
-            let last: u64 = std.num.min(first + 9, s.lyrics.len())
+            let max_lines: u64 = if s.viz_on { 7u64 } else { 9u64 }
+            let last: u64 = std.num.min(first + max_lines, s.lyrics.len())
             v.col("lyr_lines", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                 for li in first..last {
                     let line = s.lyrics[li]
@@ -2637,6 +3059,108 @@ priv fn draw_lyrics(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
     }
 }
 
+priv fn viz_kind_label(k: u64) -> str {
+    match k {
+        0 => "Wave",
+        1 => "Bars",
+        2 => "Pulse",
+        3 => "VU meter",
+        _ => "None"
+    }
+}
+
+/// Paints the active audio visualization (canvas-local coordinates `w` x `h`).
+priv fn paint_viz(mut c: ui.canvas.Ctx, kind: u64, bands: [f32], level: f32, phase: f32, w: f32, h: f32, t: AppTheme) {
+    let lvl = std.f32.max(0.0, std.f32.min(1.0, level))
+    if kind == 0u64 {
+        // Wave: flowing line whose amplitude follows the spectrum level.
+        let st = ui.canvas.StrokeStyle { width: 1.8, ink: t.accent, caps: ui.CAP_ROUND }
+        let n = 44u64
+        let px = 2.0
+        let py = h * 0.5
+        for i in 1..=n {
+            let x = 2.0 + (w - 4.0) * i.to_f32() / n.to_f32()
+            let band_i = (i % 8u64)
+            let b = if band_i < bands.len() { bands[band_i] } else { lvl }
+            let amp = (0.12 + lvl * 0.55 + b * 0.35) * h * 0.42
+            let y = h * 0.5 + std.f32.sin(phase + i.to_f32() * 0.42) * amp
+            c.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(x, y), st)
+            px = x
+            py = y
+        }
+    } else if kind == 1u64 {
+        // Bars: 8 spectrum bands with room for the round caps inside the canvas.
+        let bw = (w - 12.0) / 8.0
+        let base = h - bw * 0.25
+        let max_h = h - bw * 0.5
+        for i in 0..8u64 {
+            let b = if i < bands.len() { bands[i] } else { 0.0 }
+            let bh = 2.0 + std.f32.max(0.0, std.f32.min(1.0, b)) * (max_h - 2.0)
+            let x = 6.0 + bw * (i.to_f32() + 0.5)
+            let st = ui.canvas.StrokeStyle { width: bw * 0.5, ink: t.accent, caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(x, base), ui.canvas.Pt.new(x, base - bh), st)
+        }
+    } else if kind == 2u64 {
+        // Pulse: two concentric rings whose radii breathe with the level.
+        let cx = w * 0.5
+        let cy = h * 0.5
+        let r = h * 0.16 + lvl * h * 0.26
+        let st1 = ui.canvas.StrokeStyle { width: 2.0, ink: t.accent, caps: ui.CAP_ROUND }
+        c.arc(ui.canvas.Pt.new(cx, cy), r, 0.0, 6.2832, st1)
+        let r2 = r * 0.55 + std.f32.sin(phase) * 1.5
+        if r2 > 1.5 {
+            let st2 = ui.canvas.StrokeStyle { width: 1.4, ink: t.muted, caps: ui.CAP_ROUND }
+            c.arc(ui.canvas.Pt.new(cx, cy), r2, 0.0, 6.2832, st2)
+        }
+    } else {
+        // VU meter: 20 segments lit from the left by the overall level.
+        let segs = 20u64
+        let seg_w = (w - 12.0) / segs.to_f32()
+        let lit = std.num.min(segs, (lvl * segs.to_f32()).to_u64() + (if lvl > 0.02 { 1u64 } else { 0u64 }))
+        for i in 0..segs {
+            let x = 6.0 + seg_w * (i.to_f32() + 0.5)
+            let ink = if i < lit { t.accent } else { t.border }
+            let st = ui.canvas.StrokeStyle { width: seg_w * 0.62, ink, caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(x, h * 0.66), ui.canvas.Pt.new(x, h * 0.34), st)
+        }
+    }
+}
+
+/// Clickable visualization strip at the bottom of the now-playing/lyrics pane.
+priv fn draw_viz(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
+    if !s.viz_on { return }
+    let bg = if bg_visible(s) { t.bg.with_alpha(alpha_cap(blend_center(s) + 0.14)) } else { t.panel.with_alpha(0.55) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(t.hover)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 8.0
+        pad: ui.Insets.xy(6.0, 4.0)
+    })
+    v.row("viz", ui.Box { style: st, w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        v.on_click(.CycleVizKind)
+        v.describe_click_label("Audio visualization: ${viz_kind_label(s.viz_kind)}; click to cycle")
+        v.canvas("viz_canvas", ui.Size { w: 196.0, h: 32.0 }) { mut c, _ =>
+            paint_viz(mut c, s.viz_kind, s.viz_bands.view_of(), s.viz_level, s.viz_phase, 196.0, 32.0, t)
+        }
+        v.col("viz_meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+            v.text_box("t", viz_kind_label(s.viz_kind), .Fill, .Hug, v.style(ui.Style {
+                font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Right),
+                color: .Some(t.text),
+                text_trim: .Cap,
+            }))
+            v.text_box("s", "click to cycle", .Fill, .Hug, v.style(ui.Style {
+                font: ui.Font.aligned(9.5, ui.FACE_REGULAR, .Right),
+                color: .Some(t.muted),
+                text_trim: .Cap,
+            }))
+        })
+        icon(mut v, "viz_chev", "chevron-down", 12.0, t.muted)
+    }
+    tip_on(mut v, "Audio visualization: ${viz_kind_label(s.viz_kind)} — click to cycle Wave, Bars, Pulse, VU meter, None")
+}
+
 priv fn draw_right(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
     let panel_bg = if bg_visible(s) { t.panel.with_alpha(blend_panel(s)) } else { t.panel }
     let panel_st = v.style(ui.Style { bg: .Some(panel_bg), pad: ui.Insets.all(16.0) })
@@ -2652,6 +3176,309 @@ priv fn draw_right(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
         }
         separator(mut v, "sep_lyr", t.border)
         draw_lyrics(mut v, s, t)
+        if s.viz_on {
+            draw_viz(mut v, s, t)
+        }
+    }
+}
+
+/// Small tab strip for the 400 pt compact view: six labels in one row.
+priv fn compact_tabs(mut v: ui.View<Msg>, choice: u64, t: AppTheme) {
+    let names = ["Lyrics", "Playlists", "Library", "Theme", "Settings", "About"]
+    v.row("cp_tabs", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 3.0 }, |mut v| {
+        for i in 0..names.len() {
+            let active = i == choice
+            let st = v.style(ui.Style {
+                bg: .Some(if active { t.selected } else { t.bg.with_alpha(0.0) })
+                hover_bg: .Some(if active { t.selected } else { t.hover })
+                pressed_bg: .Some(t.selected)
+                radius: 6.0
+                pad: ui.Insets.xy(7.0, 0.0)
+                font: ui.Font.aligned(11.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+                color: .Some(if active { t.text } else { t.muted })
+                text_trim: .Cap
+            })
+            v.button_box("cp_tab$i", names[i], .Hug, .Fixed { pt: 30.0 }, st, .SetCompactTab(i))
+        }
+    })
+}
+
+/// 32 pt compact icon button (heart / remove) with a comfortable hit target.
+priv fn compact_round_btn(mut v: ui.View<Msg>, key: str, icon_name: str, label: str, ink: ui.Color, t: AppTheme, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .None
+        hover_bg: .Some(t.hover)
+        pressed_bg: .Some(t.selected)
+        radius: 6.0
+        pad: ui.Insets.zero()
+    })
+    v.col(key, ui.Box { style: st, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }, |mut v| {
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        icon(mut v, "g", icon_name, 15.0, ink)
+    })
+}
+
+/// Compact Playlists tab: saved playlists (Liked Songs first) + inline new playlist form.
+priv fn draw_compact_playlists(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
+    let head_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    v.col("cp_pls", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 8.0 } }) { mut v =>
+        v.row("cp_pl_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text_box("t", "Playlists", .Fill, .Hug, head_st)
+            button_sized(mut v, "cp_pl_new", "+ New playlist", .Outline, .Sm, t, .NewPlaylistOpen)
+        }
+        if s.new_pl_open {
+            let field_st = v.style(ui.Style {
+                bg: .Some(if bg_visible(s) { t.bg.with_alpha(alpha_cap(blend_center(s) + 0.14)) } else { t.bg })
+                border_w: 1.0
+                border: .Some(t.input)
+                radius: 8.0
+                pad: ui.Insets.xy(8.0, 0.0)
+            })
+            v.row("cp_new_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_st }
+                v.field("cp_new_field", "Playlist name", s.new_pl_name, spec, |move text| .NewPlaylistName(move text))
+                button_sized(mut v, "cp_new_ok", "Create", .Primary, .Sm, t, .CreatePlaylist)
+                button_sized(mut v, "cp_new_cancel", "Cancel", .Ghost, .Sm, t, .NewPlaylistCancel)
+            }
+        }
+        if s.playlists.len() == 0 {
+            v.text_box("cp_pl_empty", "No playlists yet.", .Fill, .Hug, body_st)
+        }
+        v.scroll("cp_pl_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+            for pi in 0..s.playlists.len() {
+                let pl = s.playlists[pi]
+                let active = s.playlist_open && s.playlist_sel == pi
+                let st = v.style(ui.Style {
+                    bg: .Some(if active { t.accent_soft } else { t.bg.with_alpha(0.0) })
+                    hover_bg: .Some(if active { t.accent_soft } else { t.hover })
+                    radius: 8.0
+                    pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }
+                })
+                v.row("cp_pl$pi", ui.Box { style: st, w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                    v.on_click(.PickPlaylist(pi))
+                    icon(mut v, "ic", "list-music", 16.0, if active { t.accent } else { t.muted })
+                    v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                        v.text_box("n", clip_str(pl.name, 28), .Fill, .Hug, v.style(ui.Style {
+                            font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Left),
+                            color: .Some(if active { t.accent } else { t.text }),
+                            text_trim: .Cap,
+                        }))
+                        v.text_box("c", "${pl.paths.len()} song${if pl.paths.len() == 1 { "" } else { "s" }}", .Fill, .Hug, sub_st)
+                    })
+                    icon(mut v, "chev", "chevron-right", 14.0, t.faint)
+                }
+            }
+        }
+    }
+}
+
+/// One compact single-line track row used by the 400 pt Library tab.
+priv fn compact_track_row(mut v: ui.View<Msg>, key: str, num: u64, title: str, sub: str, is_cur: bool, is_playing: bool, transcribing: bool, has_lyrics: bool, in_playlist: bool, loved: bool, track_idx: u64, t: AppTheme) {
+    let st = v.style(ui.Style {
+        bg: .Some(if is_cur { t.accent_soft } else { t.bg.with_alpha(0.0) })
+        hover_bg: .Some(if is_cur { t.accent_soft } else { t.hover })
+        radius: 7.0
+        pad: ui.Insets.xy(6.0, 0.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        v.row("main", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.on_click(.Play(track_idx))
+            v.col("lead", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                if is_playing {
+                    v.canvas("eq", ui.Size { w: 16.0, h: 16.0 }) { mut c, tm => paint_equalizer(mut c, 16.0, tm, t.accent) }
+                } else if is_cur {
+                    icon(mut v, "cur", "audio-lines", 14.0, t.accent)
+                } else {
+                    v.text("n", "${num + 1}", v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_REGULAR, .Center), color: .Some(t.faint), text_trim: .Cap }))
+                }
+            })
+            v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+                v.text_box("title", clip_str(title, 30), .Fill, .Fixed { pt: 18.0 }, v.style(ui.Style {
+                    font: ui.Font.sized(12.5, if is_cur { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }),
+                    color: .Some(t.text),
+                    text_trim: .Cap,
+                }))
+                if sub.len() > 0 {
+                    v.text_box("sub", clip_str(sub, 34), .Fill, .Fixed { pt: 15.0 }, v.style(ui.Style {
+                        font: ui.Font.sized(10.5, ui.FACE_REGULAR),
+                        color: .Some(t.muted),
+                        text_trim: .Cap,
+                    }))
+                }
+            })
+        }
+        if transcribing {
+            spinner(mut v, "sp", 14.0, t.accent)
+        } else if has_lyrics {
+            icon(mut v, "lyr", "captions", 13.0, t.faint)
+        }
+        compact_round_btn(mut v, "hbtn", "heart", if loved { "Remove from Liked Songs" } else { "Add to Liked Songs" },
+            if loved { t.accent } else { t.faint }, t, .ToggleLovedAt(track_idx))
+        if in_playlist {
+            compact_round_btn(mut v, "rm", "x", "Remove from playlist", t.faint, t, .RemoveFromPlaylist(track_idx))
+        }
+    }
+}
+
+/// Compact Library tab: nav chips (Songs/Recent/Albums/Artists), search/sort and a
+/// single-line sg song list built for the narrow width.
+priv fn draw_compact_library(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
+    let title_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    v.col("cp_lib", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 8.0 } }) { mut v =>
+        let nav_choice: u64 = if s.playlist_open { 4u64 } else if s.nav == 3u64 { 1u64 } else if s.nav == 1u64 { 2u64 } else if s.nav == 2u64 { 3u64 } else { 0u64 }
+        let nav_labels = ["Songs", "Recent", "Albums", "Artists"]
+        tab_bar(mut v, "cp_lib_tabs", nav_labels, nav_choice, t, |i| .Nav(if i == 0u64 { 0u64 } else if i == 1u64 { 3u64 } else if i == 2u64 { 1u64 } else { 2u64 }))
+        let view_title: str = if s.playlist_open {
+            if s.playlist_sel < s.playlists.len() { s.playlists[s.playlist_sel].name.clone() } else { "Playlist" }
+        } else if s.drill_kind == 1u64 { s.drill_key.clone() }
+        else if s.drill_kind == 2u64 { s.drill_key.clone() }
+        else if s.nav == 3u64 { "Recent" } else if s.nav == 1u64 { "Albums" } else if s.nav == 2u64 { "Artists" } else { "Songs" }
+        let count_line = "${s.tracks.len()} tracks  ·  showing ${s.visible.len()}"
+        v.row("cp_lib_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            if s.playlist_open || s.drill_kind != 0u64 {
+                icon_button(mut v, "cp_lib_back", "chevron-left", "Back", .Outline, t, .Back)
+            }
+            v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+                v.text_box("vt", clip_str(view_title, 26), .Fill, .Hug, title_st)
+                v.text_box("vc", clip_str(count_line, 36), .Fill, .Hug, sub_st)
+            })
+            if s.visible.len() > 0 {
+                button_sized(mut v, "cp_play_all", "Play all", .Secondary, .Sm, t, .PlayAll)
+            }
+        }
+        let field_st = v.style(ui.Style {
+            bg: .Some(if bg_visible(s) { t.bg.with_alpha(alpha_cap(blend_center(s) + 0.14)) } else { t.bg })
+            border_w: 1.0
+            border: .Some(t.input)
+            radius: 8.0
+            pad: ui.Insets.xy(8.0, 0.0)
+        })
+        let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_st }
+        v.field("cp_search", "Search library", s.query, spec, |move text| .Search(move text))
+        let show_groups = !s.playlist_open && (s.nav == 1 || s.nav == 2) && s.drill_kind == 0
+        if !show_groups {
+            v.row("cp_tools", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                let sort_recent = !s.playlist_open && s.nav == 3
+                let sort_album = !s.playlist_open && s.nav == 1 && s.drill_kind != 0
+                let cur_sort = current_sort_kind(s)
+                let cur_asc = current_asc(s)
+                let sort_labels: Vec<str> = []
+                let sort_kinds: Vec<u64> = []
+                if sort_recent { sort_labels.push("Recent"); sort_kinds.push(3u64) }
+                if sort_album { sort_labels.push("Album"); sort_kinds.push(4u64) }
+                sort_labels.push("Title"); sort_kinds.push(0u64)
+                sort_labels.push("Plays"); sort_kinds.push(1u64)
+                sort_labels.push("Liked"); sort_kinds.push(2u64)
+                let sort_choice: u64 = 0
+                for si in 0..sort_kinds.len() {
+                    if sort_kinds[si] == cur_sort { sort_choice = si }
+                }
+                let sort_w: f32 = if sort_kinds.len() >= 4u64 { 200.0 } else { 150.0 }
+                segmented(mut v, "cp_sort", sort_labels.view_of(), sort_choice, sort_w, t, |i| .SortBy(sort_kinds[i]))
+                button_sized(mut v, "cp_asc", if cur_asc { "Asc" } else { "Desc" }, .Outline, .Sm, t, .ToggleAsc)
+                icon_button(mut v, "cp_shuffle", "shuffle", if s.shuffle { "Shuffle on" } else { "Shuffle off" }, if s.shuffle { .Secondary } else { .Outline }, t, .ToggleShuffle)
+            }
+        }
+        if show_groups {
+            v.scroll("cp_groups", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+                if s.groups.len() == 0 { v.text("empty_groups", "No collections match the search.", body_st) }
+                for gi in 0..s.groups.len() {
+                    let g = s.groups[gi]
+                    group_row(mut v, "cp_g$gi", if s.nav == 1 { "disc-3" } else { "users" }, g.key.clone(), g.count, t)
+                }
+            }
+        } else {
+            v.col("cp_track_wrap", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }, |mut v| {
+                if s.visible.len() == 0 {
+                    v.col("cp_empty", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, top: 28.0, right: 0.0, bottom: 0.0 } }, |mut v| {
+                        icon(mut v, "empty_ic", "folder-open", 30.0, t.faint)
+                        v.text_box("empty_t", if s.tracks.len() == 0 { "No music yet. Choose a folder of mp3 / flac files to begin." } else if s.playlist_open { "This playlist is empty. Add songs from Songs." } else { "No tracks match the search." }, .Fill, .Hug, body_st)
+                        if s.tracks.len() == 0 {
+                            button_icon(mut v, "cp_open", "Open folder", "folder-open", .Primary, t, .OpenFolder)
+                        }
+                    })
+                }
+                let total = s.visible.len()
+                let start = std.num.min(s.list_top, total)
+                let end = std.num.min(start + TRACK_ROWS_RENDER, total)
+                let recent_view = !s.playlist_open && s.nav == 3u64
+                let in_pl = s.playlist_open
+                for pos in start..end {
+                    if recent_view && pos < s.recent_heads.len() && s.recent_heads[pos].len() > 0 {
+                        v.row("cp_recent_h$pos", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets { left: 6.0, top: 4.0, right: 0.0, bottom: 0.0 } }, |mut v| {
+                            v.text("hd", clip_str(s.recent_heads[pos].clone(), 36), v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Left), color: .Some(t.muted), text_trim: .Cap }))
+                        })
+                    }
+                    let i = s.visible[pos]
+                    if i >= s.tracks.len() { continue }
+                    let tr = s.tracks[i]
+                    let is_cur = match s.current { .Some(c) => c == i, .None => false }
+                    let is_playing = is_cur && s.playing
+                    let path = local_path(tr)
+                    let transcribing = is_cur && s.stt_dir.len() > 0 && s.stt_key == path
+                    let has_lyr = s.lyrics_ready.contains(path)
+                    let sub = if tr.artist.len() > 0 && tr.album.len() > 0 { "${tr.artist} · ${tr.album}" } else if tr.artist.len() > 0 { tr.artist.clone() } else { tr.album.clone() }
+                    compact_track_row(mut v, "cpt$pos", i, tr.title.clone(), sub, is_cur, is_playing, transcribing, has_lyr, in_pl, is_loved(s, path), i, t)
+                }
+            })
+        }
+    }
+}
+
+/// Narrow single-pane compact layout: top bar + six tabs; Lyrics tab reuses the
+/// right now-playing/lyrics pane at its native 336 pt width.
+priv fn draw_compact(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
+    let bg = if bg_visible(s) { t.bg.with_alpha(alpha_cap(blend_center(s) + 0.05)) } else { t.bg }
+    let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets { left: 12.0, top: 34.0, right: 12.0, bottom: 10.0 } })
+    v.col("compact", ui.Box { style: st, w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        v.key(ui.KeyIn.Space, ui.Mods {}, .Toggle)
+        v.key(ui.KeyIn.Right, ui.Mods {}, .Next)
+        v.key(ui.KeyIn.Left, ui.Mods {}, .Prev)
+        v.key(ui.KeyIn.Up, ui.Mods {}, .ListWheel(-1.0))
+        v.key(ui.KeyIn.Down, ui.Mods {}, .ListWheel(1.0))
+        v.key(ui.KeyIn.PageUp, ui.Mods {}, .ListWheel(-10.0))
+        v.key(ui.KeyIn.PageDown, ui.Mods {}, .ListWheel(10.0))
+        v.key(ui.KeyIn.Home, ui.Mods {}, .ListHome)
+        v.key(ui.KeyIn.End, ui.Mods {}, .ListEnd)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
+        v.row("cp_top", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            icon(mut v, "cp_logo", "music-2", 16.0, t.accent)
+            v.text("cp_name", "So7o Music", v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(t.text) }))
+            row_icon(mut v, "cp_hide", "chevron-down", "Hide to menu bar", t, t.muted, .HideToMenuBar)
+            tip_on(mut v, "Hide to the menu bar; click the music note there to reopen this compact view")
+            v.space()
+            button_icon(mut v, "cp_full", "Full view", "maximize-2", .Outline, t, .ExitCompact)
+            tip_on(mut v, "Show the full three-pane view")
+        }
+        compact_tabs(mut v, s.compact_tab, t)
+        let sep_st = v.style(ui.Style { bg: .Some(t.border) })
+        v.rect("cp_tabs_sep", ui.Box { style: sep_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+        let body_st = v.style(ui.Style {
+            bg: .Some(t.bg.with_alpha(0.90))
+            border_w: 1.0
+            border: .Some(t.border)
+            radius: 10.0
+            clip_children: true
+        })
+        v.col("cp_body", ui.Box { style: body_st, w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+            match s.compact_tab {
+                0 => {
+                    v.row("cp_lyrics", ui.Box { w: .Fill, h: .Fill, justify: .Center }, |mut v| {
+                        draw_right(mut v, s, t)
+                    })
+                }
+                1 => draw_compact_playlists(mut v, s, t)
+                2 => draw_compact_library(mut v, s, t)
+                3 => draw_themes(mut v, s, t)
+                4 => draw_settings(mut v, s, t)
+                _ => draw_about(mut v, s, t)
+            }
+        })
     }
 }
 
@@ -2676,6 +3503,9 @@ fn draw(wid: ui.app.Main, s: PlayerState, mut v: ui.View<Msg>) {
             let scrim = v.style(ui.Style { bg: .Some(t.bg.with_alpha(blend_scrim(s))) })
             v.rect("scrim", ui.Box { style: scrim, w: .Fill, h: .Fill })
         }
+        if s.compact_mode {
+            draw_compact(mut v, s, t)
+        } else {
         // Full-size-content titlebar: the top inset clears the macOS traffic-light buttons.
         let top_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 34.0, right: 0.0, bottom: 0.0 } })
         v.col("top", ui.Box { style: top_st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
@@ -2716,6 +3546,7 @@ fn draw(wid: ui.app.Main, s: PlayerState, mut v: ui.View<Msg>) {
                 })
             })
         }
+        }
         if s.tip.len() > 0 {
             let layer_st = v.style(ui.Style { overlay: true, blocks_input: false })
             let max_x = std.num.max(8.0, vw - 300.0)
@@ -2749,7 +3580,7 @@ fn draw(wid: ui.app.Main, s: PlayerState, mut v: ui.View<Msg>) {
 // ---------------------------------------------------------------------------
 
 fn on(mut s: PlayerState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
-    needs { Audio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, ui.desktop.Host }
+    needs { Audio, Menubar, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, ui.desktop.Host }
 {
     match move msg {
         .Search(text) => {
@@ -2857,8 +3688,13 @@ fn on(mut s: PlayerState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 if s.playing && new_pos > prev {
                     let delta = new_pos - prev
                     if delta > 0.0 && delta < 3.0 {
-                        s.session_ms += (delta * 1000.0).to_u64()
+                        let dms = (delta * 1000.0).to_u64()
+                        s.session_ms += dms
+                        s.play_accum_ms += dms
                     }
+                }
+                if !s.play_counted && play_counts_at(s.play_accum_ms) {
+                    count_current_play(mut s)
                 }
                 if s.session_ms >= 3000u64 { flush_listen(mut s) }
                 let done = Audio.did_finish(s.h) != 0
@@ -2870,8 +3706,29 @@ fn on(mut s: PlayerState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                         if started { cmds.after(std.time.millis(500), .TranscribeTick) }
                     }
                 }
+                if s.viz_on {
+                    s.viz_phase += 0.22
+                    if s.playing && s.h != 0 {
+                        let _ = Audio.update_spectrum(s.h)
+                        let nb: Vec<f32> = []
+                        for bi in 0..8u64 {
+                            nb.push(Audio.band(s.h, bi.to_i32()).to_f32())
+                        }
+                        s.viz_bands = move nb
+                        s.viz_level = Audio.level(s.h).to_f32()
+                    } else {
+                        let nb: Vec<f32> = []
+                        for b in s.viz_bands { nb.push(b * 0.75) }
+                        s.viz_bands = move nb
+                        s.viz_level = s.viz_level * 0.75
+                    }
+                }
                 if s.playing || s.current is .Some(_) {
-                    cmds.after(std.time.millis(200), .Tick)
+                    if s.viz_on && s.playing {
+                        cmds.after(std.time.millis(70), .Tick)
+                    } else {
+                        cmds.after(std.time.millis(200), .Tick)
+                    }
                 }
             }
         }
@@ -2964,6 +3821,8 @@ fn on(mut s: PlayerState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 s.about_open = false
             } else if s.sidebar_open {
                 s.sidebar_open = false
+            } else if s.compact_mode {
+                s.menubar_hidden = true
             }
             s.tip = ""
             s.tip_want = ""
@@ -2974,6 +3833,107 @@ fn on(mut s: PlayerState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             let res: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(c)?) } catch { std.sys.IoError { .. } => Option.None }
             let ok = match res { .Some(o) => o.status is std.sys.Exit.Code { code: 0 }, .None => false }
             if !ok { s.status = "Could not open $url" }
+        }
+        .ToggleRandTheme => {
+            s.rand_theme = !s.rand_theme
+            save_flag("random-theme.txt", s.rand_theme)
+        }
+        .ToggleRandWallpaper => {
+            s.rand_wallpaper = !s.rand_wallpaper
+            save_flag("random-wallpaper.txt", s.rand_wallpaper)
+        }
+        .ToggleResetCat(k) => {
+            if k < 7u64 {
+                if k == 6u64 {
+                    s.reset_sel = if (s.reset_sel & 64u64) != 0u64 { 0u64 } else { 64u64 }
+                } else {
+                    let bit = 1u64 << k
+                    let all_sel = (s.reset_sel & 64u64) != 0u64
+                    if all_sel { s.reset_sel = bit } else { s.reset_sel = s.reset_sel ^ bit }
+                }
+                s.reset_confirm = false
+            }
+        }
+        .ResetAsk => {
+            if s.reset_sel != 0u64 { s.reset_confirm = true } else { s.status = "Choose at least one item to reset." }
+        }
+        .ResetCancel => { s.reset_confirm = false }
+        .ResetNow => {
+            if s.reset_sel != 0u64 { apply_reset_categories(mut s, s.reset_sel) }
+        }
+        .EnterCompact => {
+            s.compact_mode = true
+            s.compact_tab = 0u64
+            s.menubar_hidden = false
+            s.themes_open = false
+            s.settings_open = false
+            s.about_open = false
+            s.sidebar_open = false
+            s.tip = ""
+            s.tip_want = ""
+        }
+        .ExitCompact => {
+            s.compact_mode = false
+            s.compact_tab = 0u64
+            s.menubar_hidden = false
+            s.tip = ""
+            s.tip_want = ""
+        }
+        .SetCompactTab(k) => {
+            if k < 6u64 { s.compact_tab = k }
+            s.tip = ""
+            s.tip_want = ""
+        }
+        .HideToMenuBar => {
+            s.menubar_hidden = true
+            s.tip = ""
+            s.tip_want = ""
+        }
+        .MenuBarTick => {
+            if s.menubar_handle != 0i64 {
+                let ev = Menubar.take_event(s.menubar_handle)
+                if ev == 1i32 || ev == 6i32 {
+                    s.menubar_hidden = false
+                    s.compact_mode = true
+                    s.compact_tab = 0u64
+                    s.themes_open = false
+                    s.settings_open = false
+                    s.about_open = false
+                    s.sidebar_open = false
+                    s.tip = ""
+                    s.tip_want = ""
+                } else if ev == 7i32 {
+                    s.menubar_hidden = false
+                    s.compact_mode = false
+                    s.compact_tab = 0u64
+                    s.tip = ""
+                    s.tip_want = ""
+                } else if ev == 8i32 {
+                    cmds.quit()
+                }
+            }
+        }
+        .ToggleVizOn => {
+            s.viz_on = !s.viz_on
+            if s.viz_on && s.viz_kind > 3u64 { s.viz_kind = 1u64 }
+            save_flag("viz.txt", s.viz_on)
+            if s.viz_on { cmds.after(std.time.millis(60), .Tick) } else { s.viz_bands = []; s.viz_level = 0.0 }
+        }
+        .CycleVizKind => {
+            if s.viz_on && s.viz_kind >= 3u64 {
+                s.viz_on = false
+                save_flag("viz.txt", false)
+                s.viz_bands = []
+                s.viz_level = 0.0
+            } else {
+                let next = if s.viz_on { s.viz_kind + 1u64 } else { 0u64 }
+                s.viz_on = true
+                s.viz_kind = next
+                save_flag("viz.txt", true)
+                save_num_flag("viz-kind.txt", next)
+                s.viz_phase = 0.0
+                cmds.after(std.time.millis(60), .Tick)
+            }
         }
         .SetThemeTab(tab) => { if tab < 4u64 { s.theme_tab = tab } }
         .CloseThemes => { s.themes_open = false }
@@ -3367,6 +4327,7 @@ fn on(mut s: PlayerState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 s.about_open = false
                 s.playlist_open = true
                 s.playlist_sel = pi
+                if s.compact_mode { s.compact_tab = 2u64 }
                 s.drill_kind = 0
                 s.drill_key = ""
                 s.add_track = .None
@@ -3398,6 +4359,10 @@ fn on(mut s: PlayerState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .DeletePlaylist => {
             if s.playlist_open && s.playlist_sel < s.playlists.len() {
+                if is_liked_playlist(s, s.playlist_sel) {
+                    s.status = "Liked Songs can't be deleted."
+                    return
+                }
                 let removed_name = s.playlists[s.playlist_sel].name.clone()
                 let kept: Vec<Playlist> = []
                 for i in 0..s.playlists.len() {
@@ -3491,9 +4456,16 @@ fn on(mut s: PlayerState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
 fn shell(s: PlayerState, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let th: ui.tokens.Theme = if light_of(s, s.theme) { .Light } else { .Dark }
     sh.window_with(ui.app.MAIN, "So7o Music", ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.app.Size { w: 1120.0, h: 760.0 } },
+        kind: .Standard {
+            initial_size: ui.app.Size { w: 1120.0, h: 760.0 }
+            min: .Some(ui.app.Size { w: 360.0, h: 480.0 })
+            close: .Ask
+            visible: !s.menubar_hidden
+        },
         theme: th,
     })
+    sh.on_close(.HideToMenuBar)
+    sh.every("menubar", std.time.millis(150), .MenuBarTick)
 }
 
 /// True when macOS is in Dark Mode (`defaults read -g AppleInterfaceStyle`).
@@ -3716,7 +4688,7 @@ priv fn sync_background(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: PlayerSta
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, Audio, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+    provide { std.sys.Host, ui.WindowHost, Audio, Menubar, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
         migrate_legacy_data()
         let pulled_init = load_pulled_themes()
         let saved_id = load_theme_id()
@@ -3748,6 +4720,10 @@ pub fn main() -> u8 {
             bg_opacity: load_bg_opacity(),
             stats_plays: load_play_stats(),
             playlists: load_playlists(),
+            rand_theme: load_flag("random-theme.txt"),
+            rand_wallpaper: load_flag("random-wallpaper.txt"),
+            viz_on: load_flag("viz.txt"),
+            viz_kind: load_num_flag("viz-kind.txt", 1u64),
         }
         let state = move mut_state
         ensure_loved_playlist(mut state)
@@ -3769,6 +4745,20 @@ pub fn main() -> u8 {
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
         while r.next(mut state, shell, draw, on) {
+            if state.menubar_handle == 0i64 {
+                state.menubar_handle = Menubar.create()
+            }
+            if state.compact_mode != state.window_compact_applied {
+                let to_compact = state.compact_mode
+                state.window_compact_applied = to_compact
+                let w: u32 = if to_compact { 400u32 } else { 1120u32 }
+                let h: u32 = if to_compact { 720u32 } else { 760u32 }
+                let _ = r.with_window(ui.app.MAIN, |mut win| {
+                    win.set_logical_size(w, h)
+                    let _ = win.post_event(2u32, 0u32, (w.to_f32() * 16.0).to_i32(), (h.to_f32() * 16.0).to_i32())
+                })
+                r.invalidate(ui.app.MAIN)
+            }
             let want = bg_want_key(state)
             if state.bg_dirty || want != state.bg_key {
                 state.bg_dirty = false
@@ -3851,4 +4841,23 @@ test "edited lyrics rebuild LRC keeping timestamps" {
     assert back[0].text == "new line"
     assert back[1].start_ms == 9000
     assert back[1].text == "extra"
+}
+
+
+test "a play counts only after more than one minute listened" {
+    assert !play_counts_at(0u64)
+    assert !play_counts_at(60000u64)
+    assert play_counts_at(60001u64)
+}
+
+test "reset checklist bit helpers" {
+    let s = PlayerState { reset_sel: 5u64 }
+    assert reset_has(s, 0u64)
+    assert !reset_has(s, 1u64)
+    assert reset_has(s, 2u64)
+    let s2 = PlayerState { reset_sel: 64u64 }
+    assert reset_has(s2, 6u64)
+    assert !reset_has(s2, 0u64)
+    assert viz_kind_label(0u64) == "Wave"
+    assert viz_kind_label(3u64) == "VU meter"
 }

@@ -371,6 +371,61 @@ priv fn config_file(name: str) -> str needs { std.sys.Env } {
     "$home/.config/so7o-music/$name"
 }
 
+/// Generic boolean flag file in the config dir (`1` or `0`).
+pub fn load_flag(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let file = config_file(name)
+    if file.len() == 0 { return false }
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(file)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    match text { .Some(t) => t.trim() == "1", .None => false }
+}
+
+pub fn save_flag(name: str, on: bool) needs { std.sys.Env, std.sys.Fs } {
+    let file = config_file(name)
+    if file.len() == 0 { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return }
+    let _: Option<()> = try { std.sys.Fs.make_dir_all("$home/.config/so7o-music")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    let _: Option<()> = try { std.sys.write_text(file, if on { "1\n" } else { "0\n" })?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+/// Small non-negative integer flag file (e.g. visualization kind).
+pub fn load_num_flag(name: str, fallback: u64) -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let file = config_file(name)
+    if file.len() == 0 { return fallback }
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(file)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    let t = match text { .Some(v) => v.trim().clone(), .None => return fallback }
+    if t.len() == 0 { return fallback }
+    let v = 0u64
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < 48u8 || c > 57u8 { return fallback }
+        v = v * 10u64 + (c - 48u8).to_u64()
+        if i >= 9u64 { return fallback }
+    }
+    v
+}
+
+pub fn save_num_flag(name: str, value: u64) needs { std.sys.Env, std.sys.Fs } {
+    let file = config_file(name)
+    if file.len() == 0 { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return }
+    let _: Option<()> = try { std.sys.Fs.make_dir_all("$home/.config/so7o-music")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    let out = ""
+    std.text.push_u64(mut out, value)
+    out.push("\n")
+    let _: Option<()> = try { std.sys.write_text(file, out)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+/// Deletes a config file if it exists (`Settings → Reset`).
+pub fn delete_flag(name: str) needs { std.sys.Env, std.sys.Fs } {
+    let file = config_file(name)
+    if file.len() == 0 { return }
+    if std.sys.Fs.exists(file) ?? false {
+        let _: Option<()> = try { std.sys.Fs.remove(file)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    }
+}
+
 /// Stem of the user-uploaded background overriding the theme wallpaper, or "".
 pub fn load_use_user_bg() -> str needs { std.sys.Env, std.sys.Fs } {
     let file = config_file("bg-user.txt")

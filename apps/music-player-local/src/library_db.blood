@@ -267,12 +267,40 @@ pub fn add_listened(path: str, ms: u64) needs { std.sys.Env, std.sys.Fs } {
     let .Some(db) = opened else { return }
     let mut_db = move db
     defer bsqlite.Database.close(move mut_db)
+    // Listening time is tracked even before a play is counted (play count needs >60s),
+    // so create the stats row on first listen if it does not exist yet.
+    let _: Option<i64> = try { Option.Some(mut_db.exec_params(
+        "INSERT OR IGNORE INTO play_stats(path, title, artist, album, plays, listened_ms, last_played) VALUES(?, '', '', '', 0, 0, 0)",
+        [bsqlite.OwnedVal.Text(std.bytes.of_str(path))])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
     let _: Option<i64> = try { Option.Some(mut_db.exec_params(
         "UPDATE play_stats SET listened_ms = listened_ms + ? WHERE path = ?",
         [
             bsqlite.OwnedVal.Int(ms.to_i64()),
             bsqlite.OwnedVal.Text(std.bytes.of_str(path)),
         ])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+}
+
+/// Deletes all playback statistics rows (Settings → Reset → Stats).
+pub fn clear_play_stats() needs { std.sys.Env, std.sys.Fs } {
+    let file = library_file()
+    if file.len() == 0 { return }
+    let opened = open_db(file)
+    let .Some(db) = opened else { return }
+    let mut_db = move db
+    defer bsqlite.Database.close(move mut_db)
+    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec("DELETE FROM play_stats")?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+}
+
+/// Deletes the indexed track/folder library rows while keeping play statistics.
+pub fn clear_library() needs { std.sys.Env, std.sys.Fs } {
+    let file = library_file()
+    if file.len() == 0 { return }
+    let opened = open_db(file)
+    let .Some(db) = opened else { return }
+    let mut_db = move db
+    defer bsqlite.Database.close(move mut_db)
+    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec("DELETE FROM tracks")?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec("DELETE FROM folders")?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
 }
 
 /// All tracked play statistics, most played first.

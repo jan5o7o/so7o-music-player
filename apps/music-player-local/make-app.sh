@@ -6,7 +6,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
 DIST="$SCRIPT_DIR/dist"
-VERSION="0.1.0"
+VERSION="0.2.0"
 BUILD="1"
 BIN_NAME="So7o Music"
 

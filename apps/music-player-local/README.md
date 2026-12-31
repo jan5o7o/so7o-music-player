@@ -15,7 +15,7 @@ Three panes, left to right:
 
 | Pane | Contents |
 |---|---|
-| Sidebar (232 pt, auto-collapsing under 940 pt window width) | Brand, **Open folder**, Library (**Songs / Recent / Albums / Artists**), saved **Playlists** (create with `+`, includes the default **Loved** playlist), **Theme / Settings / About** rows, current folder path + Rescan |
+| Sidebar (232 pt, auto-collapsing under 940 pt window width) | Brand, **Open folder**, Library (**Songs / Recent / Albums / Artists**), saved **Playlists** (create with `+`, includes the default **Liked Songs** playlist), **Theme / Settings / About** rows, current folder path + Rescan |
 | Center | View header with title, track/collection count and **Play all**; search field, sort (Title / Artist / Album) + direction, shuffle toggle; the track list or collection list; inline status line |
 | Right (336 pt) | Now playing (art tile, title/artist/album, seek slider, transport, volume) and the synced **Lyrics** pane |
 

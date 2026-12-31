@@ -5,7 +5,7 @@
 /// `apps/music-player-core`.
 Package {
     name: "music-player-local"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "src"
     entry: "music_player_local.main"
     caps: [.Fs, .Net, .Env, .Stdio, .Clock, .Random, .Scheduler, .Process]
@@ -19,12 +19,12 @@ Package {
         Dep { name: "music-player-core", source: .Path { path: "../music-player-core" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
     ]
     ffi: Ffi {
-        symbols: ["blood_audio_*"]
+        symbols: ["blood_audio_*", "blood_menubar_*"]
         macos: Link {
             c_sources: ["mac/audio_shim.m"]
             include_dirs: ["mac"]
             c_flags: ["-fobjc-arc"]
-            frameworks: ["Foundation", "AVFoundation", "AVFAudio", "CoreMedia"]
+            frameworks: ["Foundation", "AppKit", "AVFoundation", "AVFAudio", "CoreMedia"]
         }
     }
 }
