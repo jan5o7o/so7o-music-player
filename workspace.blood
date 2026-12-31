@@ -1,0 +1,10 @@
+/// So7o Music — public release workspace: the macOS player and its shared
+/// media/lyrics/cache core.
+Workspace {
+    members: ["apps/*"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

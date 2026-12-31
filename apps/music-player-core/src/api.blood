@@ -1,0 +1,367 @@
+/// Local library helpers shared by the So7o Music player: track records,
+/// recursive folder scan, tag enrichment from local bytes, grouping/sorting,
+/// random pick, lyric timing helpers.
+namespace music_player
+
+pub struct Track {
+    pub title: str
+    pub path: str
+    pub url: str
+    pub lower: str
+    pub artist: str = ""
+    pub album: str = ""
+    pub genre: str = ""
+    pub year: str = ""
+    pub track: str = ""
+    pub disc: str = ""
+    pub added_at: i64 = 0
+    pub local: bool = false
+}
+
+pub struct Group { pub key: str, pub count: u64 }
+
+pub fn track_title(name: str) -> str {
+    let n = name.trim()
+    let lower = std.text.ascii_lower_str(n)
+    if lower.ends_with(".flac") { return n[0..n.len() - 5].clone() }
+    if lower.ends_with(".mp3") { return n[0..n.len() - 4].clone() }
+    n.clone()
+}
+
+pub fn is_flac_path(path: str) -> bool {
+    std.text.ascii_lower_str(path).ends_with(".flac")
+}
+
+const LOCAL_PREFIX: str = "local:"
+
+pub fn audio_ext(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".mp3") || low.ends_with(".flac") || low.ends_with(".m4a") || low.ends_with(".wav")
+}
+
+priv fn scan_dir_into(dir: str, base: str, depth: u64, mut out: Vec<Track>) needs { std.sys.Fs } {
+    if depth > 16u64 { return }
+    let entries: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(list) = entries else { return }
+    for e in list {
+        if e.hidden { continue }
+        let p = std.path.join(dir, e.name)
+        let gk: Option<std.sys.FileKind> = try { Option.Some(std.sys.Fs.stat(p)?.kind) } catch { std.sys.IoError { .. } => Option.None }
+        let is_dir = match gk { .Some(k) => k is std.sys.FileKind.Dir, .None => false }
+        if is_dir {
+            scan_dir_into(p, base, depth + 1, mut out)
+        } else if audio_ext(e.name) {
+            out.push(local_track(p, e.name, base))
+        }
+    }
+}
+
+/// Recursively walks `dir` (all subfolders, hidden entries skipped, depth capped)
+/// and returns every audio file as a local track.
+pub fn scan_folder(dir: str) -> Vec<Track> needs { std.sys.Fs } {
+    let out: Vec<Track> = []
+    scan_dir_into(dir, dir, 0u64, mut out)
+    out
+}
+
+pub fn strip_leading_slash(s: str) -> str {
+    if s.len() > 0 && s.byte(0) == 47u8 { s[1..].clone() } else { s.clone() }
+}
+
+pub fn slice_owned(s: str, from: u64) -> str {
+    s[from..].clone()
+}
+
+pub fn local_track(full: str, name: str, base: str) -> Track {
+    let title = track_title(name)
+    let rel = if full.starts_with(base) { strip_leading_slash(slice_owned(full, base.len())) } else { name.clone() }
+    let url = "local:$rel"
+    let t = Track { title: move title, path: move url, url: "local:$full", lower: "", local: true }
+    let low = track_lower(t)
+    Track { lower: move low, ..t }
+}
+
+
+/// Reads at most `max` bytes from the start of a file on disk (no whole-file read).
+pub fn read_head(path: str, max: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(f) = fd else { return Option.None }
+    let out = std.bytes.Bytes.with_capacity(max)
+    let got: Option<u64> = try { Option.Some(std.sys.Fs.read_at(f, 0u64, max, mut out)?) } catch { std.sys.IoError { .. } => Option.None }
+    std.sys.Fs.close_quiet(move f)
+    match got {
+        .Some(_) => Option.Some(out.view_of().to_vec())
+        .None => Option.None
+    }
+}
+
+
+/// Fills tags for local files from their bytes on disk.
+pub fn load_local_tags(mut tracks: Vec<Track>) needs { std.sys.Fs } {
+    for i in 0..tracks.len() {
+        let path = if tracks[i].url.starts_with("local:") { slice_owned(tracks[i].url, 6) } else { "" }
+        if path.len() == 0 { continue }
+        let is_flac = is_flac_path(path)
+        let head = read_head(path, 8_192u64)
+        match head {
+            .Some(bytes) => {
+                match parse_head(bytes.view_of(), is_flac) {
+                    HeadInfo.Tags(tags) => merge_tags(mut tracks[i], tags)
+                    HeadInfo.Incomplete { bytes: want } => {
+                        let big = read_head(path, std.num.min(want + 64u64, 1_048_576u64))
+                        match big {
+                            .Some(b2) => match parse_head(b2.view_of(), is_flac) {
+                                HeadInfo.Tags(tags) => merge_tags(mut tracks[i], tags)
+                                _ => {}
+                            }
+                            .None => {}
+                        }
+                    }
+                    HeadInfo.Tail => {
+                        let st: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => Option.None }
+                        match st {
+                            .Some(s) => {
+                                if s.len >= 128 {
+                                    let fd: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?) } catch { std.sys.IoError { .. } => Option.None }
+                                    match fd {
+                                        .Some(f) => {
+                                            let tail: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read_exact_at(f, s.len - 128, 128)?) } catch { std.sys.IoError { .. } => Option.None }
+                                            std.sys.Fs.close_quiet(move f)
+                                            match tail {
+                                                .Some(tb) => { merge_tags(mut tracks[i], parse_v1(tb.view_of())) }
+                                                .None => {}
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn track_lower(t: Track) -> str {
+    std.text.lower("${t.title}|${t.artist}|${t.album}|${t.genre}|${t.year}")
+}
+
+
+pub fn matching(tracks: [Track], query: str, filter_kind: u64, filter: str) -> Vec<u64> {
+    let q = std.text.lower(query.trim())
+    let out = Vec.with_capacity<u64>(tracks.len())
+    for i in 0..tracks.len() {
+        if filter_kind != 0 {
+            let f = group_key(tracks[i], filter_kind)
+            if f != filter { continue }
+        }
+        if q.len() == 0 || tracks[i].lower.contains(q) { out.push(i) }
+    }
+    out
+}
+
+pub fn group_key(t: Track, mode: u64) -> str {
+    match mode {
+        1 => if t.artist.len() > 0 { t.artist.clone() } else { "Unknown Artist" }
+        2 => if t.album.len() > 0 { t.album.clone() } else { "Unknown Album" }
+        3 => if t.genre.len() > 0 { t.genre.clone() } else { "Unknown Genre" }
+        4 => if t.year.len() > 0 { t.year.clone() } else { "Unknown Year" }
+        _ => t.title.clone()
+    }
+}
+
+pub fn sort_tracks_by_album(tracks: [Track], idx: [u64]) -> Vec<u64> {
+    let keyed = Vec.with_capacity<(str, u64)>(idx.len())
+    for i in idx {
+        let k = std.text.lower("${tracks[i].artist}|${tracks[i].album}|${tracks[i].year}|${tracks[i].title}")
+        keyed.push((k, i))
+    }
+    keyed.sort_by(|a: (str, u64), b: (str, u64)| -> std.Ordering { a.0.cmp(b.0) })
+    let out = Vec.with_capacity<u64>(keyed.len())
+    for k in keyed { out.push(k.1) }
+    out
+}
+
+/// Recomputes the groups and the playable/filtered track index list for the current
+/// search box, browse mode and active group filter.
+pub fn filter_label(kind: u64) -> str {
+    match kind {
+        1 => "Artist"
+        2 => "Album"
+        3 => "Genre"
+        4 => "Year"
+        _ => ""
+    }
+}
+
+/// Top-level groups for a browse mode (1 artist, 2 album, 3 genre, 4 year), counted
+/// over the tracks matching the search box, sorted by name.
+pub fn groups_for(tracks: [Track], query: str, mode: u64) -> Vec<Group> {
+    let idx = matching(tracks, query, 0, "")
+    let counts = std.Map.with_capacity<str, u64>(idx.len())
+    for i in idx {
+        let k = group_key(tracks[i], mode)
+        let n = counts.lookup(k) ?? 0
+        counts.insert(k, n + 1)
+    }
+    let keys = counts.keys()
+    keys.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    let out = Vec.with_capacity<Group>(keys.len())
+    for k in keys {
+        let n = counts.get(k) ?? 0
+        out.push(Group { key: k.clone(), count: n })
+    }
+    out
+}
+
+
+
+pub fn merge_tags(mut t: Track, move tags: Tags) {
+    if tags.title.len() > 0 { t.title = tags.title }
+    t.artist = tags.artist
+    t.album = tags.album
+    t.genre = tags.genre
+    t.year = tags.year
+    if tags.track.len() > 0 { t.track = tags.track }
+    if tags.disc.len() > 0 { t.disc = tags.disc }
+    t.lower = track_lower(t)
+}
+
+pub fn parse_v1_head(body: Vec<u8>) -> bool {
+    body.len() >= 128 && body[0] == 84 && body[1] == 65 && body[2] == 71
+}
+
+pub fn sort_key(t: Track, kind: u64) -> str {
+    match kind {
+        1 => std.text.lower(if t.artist.len() > 0 { t.artist } else { "unknown artist" })
+        2 => std.text.lower(if t.album.len() > 0 { t.album } else { "unknown album" })
+        3 => if t.year.len() > 0 { t.year.clone() } else { "9999" }
+        4 => std.text.lower(if t.genre.len() > 0 { t.genre } else { "unknown genre" })
+        5 => std.text.lower(t.path)
+        _ => std.text.lower(t.title)
+    }
+}
+
+pub fn sort_label(kind: u64) -> str {
+    match kind {
+        1 => "Artist"
+        2 => "Album"
+        3 => "Year"
+        4 => "Genre"
+        5 => "Path"
+        _ => "Title"
+    }
+}
+
+/// Sorts the given track indices by `kind` (0 title, 1 artist, 2 album, 3 year,
+/// 4 genre, 5 path), ascending or descending, tie-broken by title then index.
+pub fn sort_indices(tracks: [Track], idx: [u64], kind: u64, asc: bool) -> Vec<u64> {
+    let keyed = Vec.with_capacity<(str, str, u64)>(idx.len())
+    for i in idx {
+        let k = sort_key(tracks[i], kind)
+        let title = std.text.lower(tracks[i].title)
+        keyed.push((k, title, i))
+    }
+    keyed.sort_by(|a: (str, str, u64), b: (str, str, u64)| -> std.Ordering {
+        let c = a.0.cmp(b.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2))
+        if asc { c } else { c.reverse() }
+    })
+    let out = Vec.with_capacity<u64>(keyed.len())
+    for k in keyed { out.push(k.2) }
+    out
+}
+
+
+priv fn tag_num(s: str, fallback: u64) -> u64 {
+    let t = s.trim()
+    if t.len() == 0 { return fallback }
+    let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(t)?) } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.None }
+    match parsed {
+        .Some(v) => v
+        .None => fallback
+    }
+}
+
+/// Sorts indices in original album-release order: disc number, then track number,
+/// then title. Missing track numbers sort after numbered tracks.
+pub fn sort_album_order(tracks: [Track], idx: [u64]) -> Vec<u64> {
+    let keyed = Vec.with_capacity<(u64, u64, str, u64)>(idx.len())
+    for i in idx {
+        let disc = tag_num(tracks[i].disc, 1u64)
+        let trk = tag_num(tracks[i].track, 9999u64)
+        keyed.push((disc, trk, std.text.lower(tracks[i].title), i))
+    }
+    keyed.sort_by(|a: (u64, u64, str, u64), b: (u64, u64, str, u64)| -> std.Ordering {
+        a.0.cmp(b.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2)).then(a.3.cmp(b.3))
+    })
+    let out = Vec.with_capacity<u64>(keyed.len())
+    for k in keyed { out.push(k.3) }
+    out
+}
+
+
+pub fn rand_index(n: u64) -> (u64, u64) needs { std.sys.Random } {
+    if n == 0 { return (0, 0) }
+    let seed = try { std.sys.Random.bytes(8u64)? } catch { std.os.Errno { .. } => Vec.new<u8>() }
+    let v: u64 = if seed.len() >= 8 { std.bytes.load_u64_le(seed.view_of(), 0) } else { std.perf.now_ns() }
+    (v % n, v)
+}
+
+pub fn words_span(words: [LyricWord], from: u64, to: u64) -> str {
+    let out = ""
+    for k in from..to {
+        if k > from { out.push(" ") }
+        out.push(words[k].text)
+    }
+    out
+}
+
+pub fn fmt_time(secs: f64) -> str {
+    let total: u64 = if secs > 0.0 && std.f64.is_finite(secs) { secs.to_u64() } else { 0 }
+    let m = total / 60
+    let s = total % 60
+    let out = ""
+    std.text.push_u64(mut out, m)
+    out.push(":")
+    if s < 10 { out.push("0") }
+    std.text.push_u64(mut out, s)
+    out
+}
+
+
+test "sort_album_order follows disc and track numbers, not titles" {
+    let ts: Vec<Track> = []
+    ts.push(Track { title: "Zebra", path: "p", url: "local:/m/z.mp3", lower: "zebra", track: "3", disc: "1", local: true })
+    ts.push(Track { title: "Alpha", path: "p", url: "local:/m/a.mp3", lower: "alpha", track: "1", disc: "1", local: true })
+    ts.push(Track { title: "Middle", path: "p", url: "local:/m/m.mp3", lower: "middle", track: "2", disc: "1", local: true })
+    ts.push(Track { title: "Disc Two", path: "p", url: "local:/m/d2.mp3", lower: "disc two", track: "1", disc: "2", local: true })
+    let idx: Vec<u64> = [0, 1, 2, 3]
+    let order = sort_album_order(ts.view_of(), idx.view_of())
+    assert order[0] == 1
+    assert order[1] == 2
+    assert order[2] == 0
+    assert order[3] == 3
+}
+
+test "scan_folder recurses through nested subfolders" {
+    provide { std.sys.SystemFs } {
+        let root = "/tmp/music-player-scan-test"
+        let _: Option<()> = try { std.sys.Fs.make_dir_all("$root/a/b/c")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        let _: Option<()> = try { std.sys.write_text("$root/top.mp3", "")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        let _: Option<()> = try { std.sys.write_text("$root/a/b/c/deep.flac", "")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        let _: Option<()> = try { std.sys.write_text("$root/a/b/not-a-song.txt", "")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        let found = scan_folder(root)
+        assert found.len() == 2
+        let saw_deep = false
+        for t in found { if local_path_of(t).ends_with("deep.flac") { saw_deep = true } }
+        assert saw_deep
+    }
+}
+
+priv fn local_path_of(t: Track) -> str {
+    if t.url.starts_with("local:") { slice_owned(t.url, 6) } else { "" }
+}

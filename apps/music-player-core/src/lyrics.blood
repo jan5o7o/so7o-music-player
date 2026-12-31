@@ -1,0 +1,251 @@
+/// LRC lyrics parsing and word timing for the music player.
+///
+/// Parses LRC text from a sidecar file or the lyrics cache (line timestamps
+/// `[mm:ss.xx]`, optional enhanced `<mm:ss.xx>` word tags, metadata tags skipped).
+/// Plain line-synced LRC gets word start times by spreading each line's interval
+/// over its words by length — the same interpolation idea brut-studio's
+/// `AlignLyrics` uses for words the transcriber missed. Untimed lines carry
+/// `timed: false` and render dim without a highlight.
+namespace music_player
+
+pub struct LyricWord {
+    pub text: str
+    pub start_ms: u64
+}
+
+pub struct LyricLine {
+    pub start_ms: u64
+    pub end_ms: u64
+    pub text: str
+    pub words: Vec<LyricWord>
+    pub timed: bool
+}
+
+pub fn split_words(s: str) -> Vec<str> {
+    let out = Vec.with_capacity<str>(s.len() / 5 + 1)
+    let at: u64 = 0
+    let n = s.len()
+    while at < n {
+        while at < n && (s.byte(at) == 32u8 || s.byte(at) == 9u8) { at += 1 }
+        if at >= n { break }
+        let start = at
+        while at < n && s.byte(at) != 32u8 && s.byte(at) != 9u8 { at += 1 }
+        out.push(s[start..at].clone())
+    }
+    out
+}
+
+/// Parses a `[mm:ss.xx]` / `[mm:ss.xxx]` / `<mm:ss.xx>` tag starting at `open_at`.
+/// Returns `(milliseconds, index after the closing bracket)`.
+priv fn parse_tag_time(s: str, open_at: u64) -> Option<(u64, u64)> {
+    if open_at >= s.len() { return Option.None }
+    let opener = s.byte(open_at)
+    let closer: u8 = if opener == 60u8 { 62u8 } else if opener == 91u8 { 93u8 } else { return Option.None }
+    let i = open_at + 1
+    let mins: u64 = 0
+    let md: u64 = 0
+    while i < s.len() && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+        mins = mins * 10 + (s.byte(i) - 48u8).to_u64()
+        i += 1
+        md += 1
+    }
+    if md == 0 || i >= s.len() || s.byte(i) != 58u8 { return Option.None }
+    i += 1
+    let secs: u64 = 0
+    let sd: u64 = 0
+    while i < s.len() && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+        secs = secs * 10 + (s.byte(i) - 48u8).to_u64()
+        i += 1
+        sd += 1
+    }
+    if sd == 0 { return Option.None }
+    let frac: u64 = 0
+    let fd: u64 = 0
+    if i < s.len() && (s.byte(i) == 46u8 || s.byte(i) == 58u8) {
+        i += 1
+        while i < s.len() && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+            frac = frac * 10 + (s.byte(i) - 48u8).to_u64()
+            i += 1
+            fd += 1
+        }
+    }
+    if i >= s.len() || s.byte(i) != closer { return Option.None }
+    let frac_ms: u64 = if fd == 0 { 0 }
+        else if fd == 1 { frac * 100 }
+        else if fd == 2 { frac * 10 }
+        else if fd == 3 { frac }
+        else { frac / 10 }
+    let total = mins * 60_000 + secs * 1000 + frac_ms
+    Option.Some((total, i + 1))
+}
+
+/// Words of one line with enhanced `<mm:ss.xx>` tags honored when present.
+priv fn tagged_words(content: str) -> Option<Vec<LyricWord>> {
+    if content.len() == 0 { return Option.None }
+    // Look for a `<` that starts a time tag.
+    let probe = std.bytes.find_byte(std.bytes.of_str(content), 0u64, content.len(), 60u8)
+    if probe >= content.len() { return Option.None }
+    let words = Vec.with_capacity<LyricWord>(content.len() / 5 + 1)
+    let at: u64 = 0
+    let mark: u64 = 0
+    while at < content.len() {
+        if content.byte(at) == 60u8 {
+            let tag = parse_tag_time(content, at)
+            if tag is .Some(t) {
+                mark = t.0
+                at = t.1
+                continue
+            }
+        }
+        let start = at
+        while at < content.len() && content.byte(at) != 60u8 { at += 1 }
+        let chunk = content[start..at]
+        for w in split_words(chunk) {
+            words.push(LyricWord { text: w.clone(), start_ms: mark })
+        }
+    }
+    if words.len() == 0 { Option.None } else { Option.Some(move words) }
+}
+
+priv fn word_weight(w: str) -> u64 {
+    if w.len() == 0 { 1 } else { w.len() }
+}
+
+/// Spreads `[start_ms, end_ms]` across `words` by length; first word starts at `start_ms`.
+priv fn spread_words(words: Vec<str>, start_ms: u64, end_ms: u64) -> Vec<LyricWord> {
+    let out = Vec.with_capacity<LyricWord>(words.len())
+    if words.len() == 0 { return out }
+    let total_w: u64 = 0
+    for w in words { total_w += word_weight(w) }
+    if total_w == 0 { return out }
+    let span: u64 = if end_ms > start_ms { end_ms - start_ms } else { 0 }
+    let acc: u64 = 0
+    for w in words {
+        let st = start_ms + span * acc / total_w
+        out.push(LyricWord { text: w.clone(), start_ms: st })
+        acc += word_weight(w)
+    }
+    out
+}
+
+/// Parses LRC text into timed lines sorted by start, with word times filled in.
+/// `synced == false` keeps plain lines untimed (shown dim, no highlight).
+pub fn parse_lrc(text: str, synced: bool) -> Vec<LyricLine> {
+    let lines = Vec.with_capacity<LyricLine>(text.lines().len() + 4)
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.len() == 0 { continue }
+        let stamps = Vec.with_capacity<u64>(2)
+        let at: u64 = 0
+        while at < line.len() && line.byte(at) == 91u8 {
+            let tag = parse_tag_time(line, at)
+            if tag is .Some(t) {
+                stamps.push(t.0)
+                at = t.1
+            } else {
+                break
+            }
+        }
+        let content: str = line[at..].trim().clone()
+        if !synced {
+            if content.len() == 0 { continue }
+            lines.push(LyricLine { start_ms: 0, end_ms: 0, text: move content, words: Vec.new<LyricWord>(), timed: false })
+            continue
+        }
+        if stamps.len() == 0 { continue }
+        for st in stamps {
+            lines.push(LyricLine { start_ms: st, end_ms: st + 4000, text: content.clone(), words: Vec.new<LyricWord>(), timed: true })
+        }
+    }
+    lines.sort_by(|a: LyricLine, b: LyricLine| -> std.Ordering { a.start_ms.cmp(b.start_ms) })
+    // End times and words. The first line with the same timestamp is the one shown;
+    // repeats with an identical start carry the same text.
+    for i in 0..lines.len() {
+        if !lines[i].timed { continue }
+        let start = lines[i].start_ms
+        let end = if i + 1 < lines.len() && lines[i + 1].start_ms > start { lines[i + 1].start_ms } else { start + 4000 }
+        let content = lines[i].text
+        let explicit = tagged_words(content)
+        let words: Vec<LyricWord> = match explicit {
+            .Some(ws) => {
+                // Enhanced LRC carries `<mm:ss.xx>` word tags inline; the displayed
+                // line must be plain text (the words joined with single spaces).
+                let plain = words_span(ws.view_of(), 0, ws.len())
+                lines[i].text = move plain
+                move ws
+            }
+            .None => spread_words(split_words(content), start, end)
+        }
+        lines[i].end_ms = end
+        lines[i].words = move words
+    }
+    lines
+}
+
+/// Index of the timed line being sung at `ms`, or `None` before the first line.
+pub fn active_line(lines: [LyricLine], ms: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..lines.len() {
+        if lines[i].timed && lines[i].start_ms <= ms {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// How many of the line's words have started by `ms` (0 means none sung yet).
+pub fn sung_words(line: LyricLine, ms: u64) -> u64 {
+    if !line.timed { return 0 }
+    let n: u64 = 0
+    for w in line.words {
+        if w.start_ms <= ms { n += 1 }
+    }
+    n
+}
+
+test "split_words keeps punctuation with its word" {
+    let w = split_words("  Hello,   world!  it's  fine ")
+    assert w.len() == 4
+    assert w[0] == "Hello,"
+    assert w[2] == "it's"
+}
+
+test "parse_lrc reads line timestamps and metadata is skipped" {
+    let lrc = "[ti:Test]\n[ar:Someone]\n[00:01.50] First line\n[00:04.00] Second line\n[00:10.20] Third line\n"
+    let lines = parse_lrc(lrc, true)
+    assert lines.len() == 3
+    assert lines[0].start_ms == 1500
+    assert lines[1].start_ms == 4000
+    assert lines[2].start_ms == 10200
+    assert lines[0].text == "First line"
+    assert lines[0].end_ms == 4000
+    assert lines[2].end_ms == 14200
+}
+
+test "three digit fraction and word interpolation" {
+    let lines = parse_lrc("[00:00.000] one two three four\n[00:00.400] last\n", true)
+    assert lines.len() == 2
+    assert lines[0].words.len() == 4
+    assert lines[0].words[0].start_ms == 0
+    assert lines[0].words[3].start_ms > 0 && lines[0].words[3].start_ms < 400
+    assert sung_words(lines[0], 0) == 1
+    assert sung_words(lines[0], 399) >= 3
+    assert active_line(lines.view_of(), 100) == .Some(0)
+    assert active_line(lines.view_of(), 500) == .Some(1)
+}
+
+test "enhanced word tags override interpolation" {
+    let lines = parse_lrc("[00:10.00]<00:10.50>Hello <00:11.25>world\n[00:12.00] next\n", true)
+    assert lines[0].words.len() == 2
+    assert lines[0].words[0].start_ms == 10500
+    assert lines[0].words[1].start_ms == 11250
+    assert lines[0].text == "Hello world"
+}
+
+test "unsynced lyrics stay untimed" {
+    let lines = parse_lrc("plain one\nplain two\n", false)
+    assert lines.len() == 2
+    assert !lines[0].timed
+    assert lines[0].words.len() == 0
+    assert active_line(lines.view_of(), 1000) is .None
+}

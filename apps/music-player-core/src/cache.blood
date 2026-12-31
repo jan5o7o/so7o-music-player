@@ -1,0 +1,111 @@
+/// Local SQLite cache for track lyrics (bsqlite: pure-Blood SQLite).
+///
+/// One file under the user cache: `$HOME/.cache/so7o-music/lyrics.sqlite`.
+/// Rows are keyed by the track path (remote locker path or local absolute path).
+/// `source` is `lrclib` / `remote` / `stt`, or `none` for a cached miss; an empty
+/// `lrc` with `source == "none"` is a negative entry (do not retry LRC fetch, but
+/// local STT may still fill it).
+namespace music_player
+
+pub struct CacheRow {
+    pub lrc: str
+    pub synced: bool
+    pub source: str
+}
+
+priv fn db_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return "" }
+    "$home/.cache/so7o-music"
+}
+
+/// One-time move of the legacy `$HOME/.cache/earl-music-player` directory to
+/// `$HOME/.cache/so7o-music` (lyrics cache, STT jobs/models, pulled themes).
+pub fn migrate_legacy_cache() needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return }
+    let old = "$home/.cache/earl-music-player"
+    let new = "$home/.cache/so7o-music"
+    if (std.sys.Fs.exists(old) ?? false) && !(std.sys.Fs.exists(new) ?? false) {
+        let _: Option<()> = try { std.sys.Fs.make_dir_all("$home/.cache")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        let _: Option<()> = try { std.sys.Fs.rename(old, new)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    }
+}
+
+pub fn cache_file() -> str needs { std.sys.Env } {
+    let d = db_dir()
+    if d.len() == 0 { return "" }
+    "$d/lyrics.sqlite"
+}
+
+priv fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let _: Option<bsqlite.Outcome> = try { Option.Some(db.exec("CREATE TABLE IF NOT EXISTS lyrics(path TEXT PRIMARY KEY, lrc TEXT, synced INTEGER, source TEXT)")?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+}
+
+pub fn cache_get(path: str) -> Option<CacheRow> needs { std.sys.Fs, std.sys.Env } {
+    let file = cache_file()
+    if file.len() == 0 { return Option.None }
+    let d = db_dir()
+    let _: Option<()> = try { std.sys.Fs.make_dir_all(d)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_rw(file)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let .Some(db) = opened else { return Option.None }
+    let mut_db = move db
+    defer bsqlite.Database.close(move mut_db)
+    ensure_schema(mut mut_db)
+    let got: Option<bsqlite.RowSet> = try { Option.Some(mut_db.query_params("SELECT lrc, synced, source FROM lyrics WHERE path = ?", [.Text(std.bytes.of_str(path))])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let .Some(rs) = got else { return Option.None }
+    if rs.len() == 0 { return Option.None }
+    let lrc = match rs.cell(0, 0) { .Some(v) => v.as_str() ?? "", .None => "" }
+    let synced = match rs.cell(0, 1) { .Some(v) => v.as_i64() ?? 0, .None => 0 } != 0
+    let source = match rs.cell(0, 2) { .Some(v) => v.as_str() ?? "", .None => "" }
+    Option.Some(CacheRow { lrc: lrc.clone(), synced, source: source.clone() })
+}
+
+pub fn cache_put(path: str, lrc: str, synced: bool, source: str) needs { std.sys.Fs, std.sys.Env } {
+    let file = cache_file()
+    if file.len() == 0 { return }
+    let d = db_dir()
+    let _: Option<()> = try { std.sys.Fs.make_dir_all(d)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_rw(file)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let .Some(db) = opened else { return }
+    let mut_db = move db
+    defer bsqlite.Database.close(move mut_db)
+    ensure_schema(mut mut_db)
+    let synced_i: i64 = if synced { 1 } else { 0 }
+    let _: Option<i64> = try { Option.Some(mut_db.exec_params("INSERT OR REPLACE INTO lyrics(path, lrc, synced, source) VALUES(?, ?, ?, ?)", [
+        bsqlite.OwnedVal.Text(std.bytes.of_str(path)),
+        bsqlite.OwnedVal.Text(std.bytes.of_str(lrc)),
+        bsqlite.OwnedVal.Int(synced_i),
+        bsqlite.OwnedVal.Text(std.bytes.of_str(source)),
+    ])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+}
+
+/// Every track path that has usable cached lyrics (non-empty LRC). Used by the
+/// local player to show a lyrics-ready marker on rows without opening the DB per row.
+pub fn cache_lyric_paths() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    let file = cache_file()
+    if file.len() == 0 { return out }
+    let d = db_dir()
+    let _: Option<()> = try { std.sys.Fs.make_dir_all(d)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_rw(file)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let .Some(db) = opened else { return out }
+    let mut_db = move db
+    defer bsqlite.Database.close(move mut_db)
+    ensure_schema(mut mut_db)
+    let got: Option<bsqlite.RowSet> = try { Option.Some(mut_db.query_params("SELECT path FROM lyrics WHERE lrc != ''", [])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let .Some(rs) = got else { return out }
+    for r in 0..rs.len() {
+        let p = match rs.cell(r, 0) { .Some(v) => v.as_str() ?? "", .None => "" }
+        if p.len() > 0 { out.push(p.clone()) }
+    }
+    out
+}
+
+test "cache path lives under the user cache dir" {
+    let m: std.sys.EnvMap = try { std.sys.EnvMap.from([("HOME", "/tmp/home")])? } catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    provide { std.sys.Env.Fixed(move m) } {
+        let p = cache_file()
+        assert p == "/tmp/home/.cache/so7o-music/lyrics.sqlite"
+    }
+}

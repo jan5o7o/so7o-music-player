@@ -1,0 +1,538 @@
+/// Themes pulled from the Omarchy Theme Marketplace (https://themes.omarchy.org).
+///
+/// A pulled theme lives under `~/.cache/so7o-music/omarchy-themes/<slug>/`
+/// with `colors.toml` (the theme's palette), `meta.txt` (`name=` / `source=`),
+/// `backgrounds/*.jpg` (every wallpaper in the repo, downscaled by `sips`) and
+/// `selected.txt` (the chosen background stem). Pulling itself runs in a detached
+/// shell job driven from `main.blood`; this file loads/parses what the job wrote.
+namespace music_player_local
+
+pub struct PulledTheme {
+    pub slug: str
+    pub name: str
+    pub source: str
+    pub dir: str
+    pub backgrounds: Vec<str>
+    pub bg: u64
+    pub palette: AppTheme
+}
+
+/// App data root: the pulled themes and uploaded backgrounds live with the app's
+/// Application Support data (not inside the disposable cache directory).
+pub fn app_data_root() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return "" }
+    "$home/Library/Application Support/So7o Music"
+}
+
+pub fn pulled_root() -> str needs { std.sys.Env } {
+    let root = app_data_root()
+    if root.len() == 0 { return "" }
+    "$root/omarchy-themes"
+}
+
+/// Migrates legacy Earl-branded locations on first launch:
+/// - `~/.cache/earl-music-player` → `~/.cache/so7o-music` (via core cache)
+/// - `~/.config/earl-music-player` → `~/.config/so7o-music`
+/// - old cache `backgrounds/` + `omarchy-themes/` → Application Support
+pub fn migrate_legacy_data() needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let app = app_data_root()
+    if home.len() == 0 || app.len() == 0 { return }
+    music_player.migrate_legacy_cache()
+    let cfg_old = "$home/.config/earl-music-player"
+    let cfg_new = "$home/.config/so7o-music"
+    if (std.sys.Fs.exists(cfg_old) ?? false) && !(std.sys.Fs.exists(cfg_new) ?? false) {
+        let _: Option<()> = try { std.sys.Fs.make_dir_all("$home/.config")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+        let _: Option<()> = try { std.sys.Fs.rename(cfg_old, cfg_new)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    }
+    let _: Option<()> = try { std.sys.Fs.make_dir_all(app)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    let bases: [str; 2] = ["$home/.cache/so7o-music", "$home/.cache/earl-music-player"]
+    let names: [str; 2] = ["backgrounds", "omarchy-themes"]
+    for base in bases {
+        for name in names {
+            let old = "$base/$name"
+            let new = "$app/$name"
+            if (std.sys.Fs.exists(old) ?? false) && !(std.sys.Fs.exists(new) ?? false) {
+                let _: Option<()> = try { std.sys.Fs.rename(old, new)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+            }
+        }
+    }
+}
+
+priv fn read_text_opt(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    match text { .Some(t) => t, .None => "" }
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 {
+        let a = t.byte(0)
+        if (a == 34u8 || a == 39u8) && t.byte(t.len() - 1) == a {
+            return t[1..t.len() - 1].clone()
+        }
+    }
+    t.clone()
+}
+
+/// Parses `key = "value"` lines from an Omarchy `colors.toml` (top-level keys only;
+/// `[section]` lines are skipped since Omarchy palettes are flat).
+pub fn parse_color_map(text: str) -> std.Map<str, str> {
+    let m = std.Map.with_capacity<str, str>(64u64)
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.len() == 0 || line.byte(0) == 35u8 { continue }
+        let at: u64 = 0
+        let found = false
+        for i in 0..line.len() {
+            if line.byte(i) == 61u8 && !found { at = i; found = true }
+        }
+        if !found || at == 0 { continue }
+        let k = line[0..at].trim().clone()
+        let v = strip_quotes(line[at + 1..].trim())
+        if k.len() == 0 || v.len() == 0 { continue }
+        m.insert(k, v)
+    }
+    m
+}
+
+priv fn find_sub(s: str, needle: str) -> Option<u64> {
+    if needle.len() == 0 || needle.len() > s.len() { return Option.None }
+    let n = needle.len()
+    let last = s.len() - n
+    for i in 0..(last + 1) {
+        let m = for j in 0..n {
+            if s.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if m { return Option.Some(i) }
+    }
+    Option.None
+}
+
+/// Reads `--p-<key>: <value>;` from a theme marketplace page as a fallback palette
+/// source for repos that ship no `colors.toml`.
+pub fn parse_page_map(page: str) -> std.Map<str, str> {
+    let m = std.Map.with_capacity<str, str>(32u64)
+    let keys: [str; 11] = [
+        "background", "foreground", "accent", "red", "muted",
+        "dark-background", "lighter-background", "darker-background",
+        "selection", "dark-foreground", "bright-foreground",
+    ]
+    for key in keys {
+        let needle = "--p-$key:"
+        match find_sub(page, needle) {
+            .Some(at) => {
+                let from = at + needle.len()
+                let to: u64 = page.len()
+                let stop = false
+                for i in from..page.len() {
+                    if page.byte(i) == 59u8 && !stop { to = i; stop = true }
+                }
+                let v = page[from..to].trim().clone()
+                if v.len() > 0 && !v.starts_with("var(") && !v.starts_with("rgba") {
+                    let norm = normalized_key(key)
+                    m.insert(norm, v)
+                }
+            }
+            .None => {}
+        }
+    }
+    m
+}
+
+priv fn normalized_key(k: str) -> str {
+    let out = ""
+    for i in 0..k.len() {
+        if k.byte(i) == 45u8 { out.push("_") } else { out.push(k[i..i + 1].clone()) }
+    }
+    out
+}
+
+priv fn hex_digit(c: u8) -> Option<u32> {
+    if c >= 48u8 && c <= 57u8 { return Option.Some((c - 48u8).to_u32()) }
+    if c >= 97u8 && c <= 102u8 { return Option.Some((c - 97u8 + 10u8).to_u32()) }
+    if c >= 65u8 && c <= 70u8 { return Option.Some((c - 65u8 + 10u8).to_u32()) }
+    Option.None
+}
+
+/// Parses `#rrggbb` / `#rgb` into a 24-bit RGB value.
+pub fn parse_hex(s: str) -> Option<u32> {
+    let t = s.trim()
+    if t.len() == 0 || t.byte(0) != 35u8 { return Option.None }
+    let body = t[1..].clone()
+    if body.len() != 3 && body.len() != 6 && body.len() != 8 { return Option.None }
+    let mut_rgb = 0u32
+    if body.len() == 3 {
+        for i in 0..3 {
+            let d = match hex_digit(body.byte(i)) { .Some(v) => v, .None => return Option.None }
+            mut_rgb = mut_rgb * 256u32 + d * 17u32
+        }
+    } else {
+        for i in 0..3 {
+            let hi = match hex_digit(body.byte(i * 2)) { .Some(v) => v, .None => return Option.None }
+            let lo = match hex_digit(body.byte(i * 2 + 1)) { .Some(v) => v, .None => return Option.None }
+            mut_rgb = mut_rgb * 256u32 + hi * 16u32 + lo
+        }
+    }
+    Option.Some(mut_rgb)
+}
+
+priv fn map_color(m: std.Map<str, str>, key: str, fallback: u32) -> ui.Color {
+    let raw = m.get(key) ?? ""
+    match parse_hex(raw) {
+        .Some(rgb) => ui.Color.from_rgb(rgb, 1.0)
+        .None => ui.Color.from_rgb(fallback, 1.0)
+    }
+}
+
+/// Builds the player's AppTheme from an Omarchy palette map (`colors.toml` keys or
+/// the marketplace page's `--p-*` variables).
+pub fn palette_from_map(m: std.Map<str, str>) -> AppTheme {
+    let bg = map_color(m, "background", 0x1B1B1Bu32)
+    let fg = map_color(m, "foreground", 0xEFEBDCu32)
+    let accent = match parse_hex(m.get("accent") ?? "") {
+        .Some(rgb) => ui.Color.from_rgb(rgb, 1.0)
+        .None => match parse_hex(m.get("blue") ?? "") {
+            .Some(rgb) => ui.Color.from_rgb(rgb, 1.0)
+            .None => ui.Color.from_rgb(0xE75A50u32, 1.0)
+        }
+    }
+    let lighter = match parse_hex(m.get("lighter_background") ?? "") {
+        .Some(rgb) => ui.Color.from_rgb(rgb, 1.0)
+        .None => ui.Color.over_srgb(bg, fg, 0.12)
+    }
+    let selection = match parse_hex(m.get("selection") ?? "") {
+        .Some(rgb) => ui.Color.from_rgb(rgb, 1.0)
+        .None => lighter
+    }
+    let muted = match parse_hex(m.get("muted") ?? "") {
+        .Some(rgb) => ui.Color.from_rgb(rgb, 1.0)
+        .None => match parse_hex(m.get("dark_foreground") ?? "") {
+            .Some(rgb) => ui.Color.from_rgb(rgb, 1.0)
+            .None => ui.Color.over_srgb(bg, fg, 0.62)
+        }
+    }
+    let red = match parse_hex(m.get("red") ?? "") {
+        .Some(rgb) => ui.Color.from_rgb(rgb, 1.0)
+        .None => match parse_hex(m.get("color1") ?? "") {
+            .Some(rgb) => ui.Color.from_rgb(rgb, 1.0)
+            .None => ui.Color.from_rgb(0xFF4057u32, 1.0)
+        }
+    }
+    let mode = m.get("mode") ?? ""
+    let lum = bg.r * 0.2126 + bg.g * 0.7152 + bg.b * 0.0722
+    let light = if mode == "light" { true } else if mode == "dark" { false } else { lum > 0.30 }
+    let border = ui.Color.over_srgb(lighter, fg, 0.10)
+    AppTheme {
+        light
+        bg
+        panel: lighter
+        card: lighter
+        hover: ui.Color.over_srgb(bg, accent, 0.16)
+        selected: selection
+        border
+        input: border
+        text: fg
+        muted
+        faint: ui.Color.over_srgb(bg, muted, 0.66)
+        primary: accent
+        primary_fg: bg
+        secondary: lighter
+        secondary_fg: fg
+        accent
+        accent_fg: bg
+        accent_soft: ui.Color.over_srgb(bg, accent, 0.18)
+        destructive: red
+        destructive_fg: bg
+        ring: accent
+    }
+}
+
+priv fn meta_value(meta: str, key: str) -> str {
+    let prefix = "$key="
+    for raw in meta.lines() {
+        let line = raw.trim()
+        if line.starts_with(prefix) {
+            return line[prefix.len()..].trim().clone()
+        }
+    }
+    ""
+}
+
+/// Loads all pulled marketplace themes from the cache directory, sorted by name.
+pub fn load_pulled_themes() -> Vec<PulledTheme> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<PulledTheme> = []
+    let root = pulled_root()
+    if root.len() == 0 { return out }
+    let entries: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(root)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(list) = entries else { return out }
+    for e in list {
+        if e.hidden { continue }
+        let dir = std.path.join(root, e.name)
+        let st: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(dir)?) } catch { std.sys.IoError { .. } => Option.None }
+        let is_dir = match st { .Some(s) => s.kind is std.sys.FileKind.Dir, .None => false }
+        if !is_dir { continue }
+        let meta = read_text_opt("$dir/meta.txt")
+        let name = meta_value(meta, "name")
+        let source = meta_value(meta, "source")
+        let colors_text = read_text_opt("$dir/colors.toml")
+        let cmap = parse_color_map(colors_text)
+        let m = if (cmap.get("background") ?? "").len() > 0 {
+            cmap
+        } else {
+            parse_page_map(read_text_opt("$dir/page.html"))
+        }
+        let palette = palette_from_map(m)
+        let bgs: Vec<str> = []
+        let bentries: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list("$dir/backgrounds")?) } catch { std.sys.IoError { .. } => Option.None }
+        match bentries {
+            .Some(bs) => {
+                for be in bs {
+                    if be.hidden { continue }
+                    if be.name.ends_with(".jpg") {
+                        let stem = be.name[0..be.name.len() - 4].clone()
+                        if stem.len() > 0 { bgs.push(stem) }
+                    }
+                }
+            }
+            .None => {}
+        }
+        bgs.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+        let selected = read_text_opt("$dir/selected.txt").trim().clone()
+        let bg: u64 = 0
+        for k in 0..bgs.len() {
+            if bgs[k] == selected { bg = k }
+        }
+        out.push(PulledTheme {
+            slug: e.name.clone(),
+            name: if name.len() > 0 { name } else { e.name.clone() },
+            source
+            dir
+            backgrounds: move bgs
+            bg
+            palette
+        })
+    }
+    out.sort_by(|a: PulledTheme, b: PulledTheme| -> std.Ordering { std.text.lower(a.name).cmp(std.text.lower(b.name)) })
+    out
+}
+
+/// Path of the currently selected background image for a pulled theme.
+pub fn pulled_bg_path(t: PulledTheme) -> str {
+    if t.bg < t.backgrounds.len() {
+        "${t.dir}/backgrounds/${t.backgrounds[t.bg]}.jpg".clone()
+    } else {
+        ""
+    }
+}
+
+pub fn save_pulled_bg(dir: str, stem: str) needs { std.sys.Fs } {
+    if dir.len() == 0 || stem.len() == 0 { return }
+    let _: Option<()> = try { std.sys.write_text("$dir/selected.txt", "$stem\n")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+
+// --- user-uploaded backgrounds -------------------------------------------------
+
+/// Folder holding backgrounds the user uploaded, downscaled to `<stem>.jpg`.
+pub fn user_bg_root() -> str needs { std.sys.Env } {
+    let root = app_data_root()
+    if root.len() == 0 { return "" }
+    "$root/backgrounds"
+}
+
+pub fn user_bg_path(stem: str) -> str needs { std.sys.Env } {
+    let root = user_bg_root()
+    if root.len() == 0 || stem.len() == 0 { return "" }
+    "$root/$stem.jpg"
+}
+
+pub fn load_user_bgs() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let root = user_bg_root()
+    if root.len() == 0 { return out }
+    let entries: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(root)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(list) = entries else { return out }
+    for e in list {
+        if e.hidden { continue }
+        if e.name.ends_with(".jpg") {
+            let stem = e.name[0..e.name.len() - 4].clone()
+            if stem.len() > 0 { out.push(stem) }
+        }
+    }
+    out.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    out
+}
+
+priv fn config_file(name: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return "" }
+    "$home/.config/so7o-music/$name"
+}
+
+/// Stem of the user-uploaded background overriding the theme wallpaper, or "".
+pub fn load_use_user_bg() -> str needs { std.sys.Env, std.sys.Fs } {
+    let file = config_file("bg-user.txt")
+    if file.len() == 0 { return "" }
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(file)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    match text { .Some(t) => t.trim().clone(), .None => "" }
+}
+
+pub fn save_use_user_bg(stem: str) needs { std.sys.Env, std.sys.Fs } {
+    let file = config_file("bg-user.txt")
+    if file.len() == 0 { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return }
+    let _: Option<()> = try { std.sys.Fs.make_dir_all("$home/.config/so7o-music")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    let _: Option<()> = try { std.sys.write_text(file, "$stem\n")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+/// Whether the wallpaper should be recoloured to the active theme's palette.
+pub fn load_adapt_bg() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let file = config_file("bg-adapt.txt")
+    if file.len() == 0 { return false }
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(file)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    match text { .Some(t) => t.trim() == "1", .None => false }
+}
+
+pub fn save_adapt_bg(on: bool) needs { std.sys.Env, std.sys.Fs } {
+    let file = config_file("bg-adapt.txt")
+    if file.len() == 0 { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return }
+    let _: Option<()> = try { std.sys.Fs.make_dir_all("$home/.config/so7o-music")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    let _: Option<()> = try { std.sys.write_text(file, if on { "1\n" } else { "0\n" })?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+
+/// Stem of the selected built-in "Default backgrounds" image, or "".
+pub fn load_use_builtin_bg() -> str needs { std.sys.Env, std.sys.Fs } {
+    let file = config_file("bg-builtin.txt")
+    if file.len() == 0 { return "" }
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(file)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    match text { .Some(t) => t.trim().clone(), .None => "" }
+}
+
+pub fn save_use_builtin_bg(stem: str) needs { std.sys.Env, std.sys.Fs } {
+    let file = config_file("bg-builtin.txt")
+    if file.len() == 0 { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return }
+    let _: Option<()> = try { std.sys.Fs.make_dir_all("$home/.config/so7o-music")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    let _: Option<()> = try { std.sys.write_text(file, "$stem\n")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+/// True when the user chose "No background" (solid theme surfaces).
+pub fn load_no_bg() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let file = config_file("bg-none.txt")
+    if file.len() == 0 { return false }
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(file)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    match text { .Some(t) => t.trim() == "1", .None => false }
+}
+
+pub fn save_no_bg(on: bool) needs { std.sys.Env, std.sys.Fs } {
+    let file = config_file("bg-none.txt")
+    if file.len() == 0 { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return }
+    let _: Option<()> = try { std.sys.Fs.make_dir_all("$home/.config/so7o-music")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    let _: Option<()> = try { std.sys.write_text(file, if on { "1\n" } else { "0\n" })?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+/// Removes a user-uploaded background image from the app data folder.
+pub fn delete_user_bg(stem: str) needs { std.sys.Env, std.sys.Fs } {
+    let p = user_bg_path(stem)
+    if p.len() == 0 { return }
+    let _: Option<()> = try { std.sys.Fs.remove(p)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+priv fn lin_to_srgb_byte(c: f32) -> u8 {
+    let l = std.f32.max(0.0, std.f32.min(1.0, c))
+    let s = if l <= 0.0031308 { l * 12.92 } else { 1.055 * std.f32.pow(l, 1.0 / 2.4) - 0.055 }
+    let v = std.f32.max(0.0, std.f32.min(1.0, s)) * 255.0
+    (v + 0.5).to_u8()
+}
+
+priv fn clamp_byte(v: f32) -> u8 {
+    if v <= 0.0 { 0u8 } else if v >= 255.0 { 255u8 } else { (v + 0.5).to_u8() }
+}
+
+/// Recolours a decoded RGBA wallpaper toward the theme palette: a duotone ramp
+/// from the theme background to its foreground, pushed through the accent colour,
+/// mixed 72% with the original image so its detail and texture survive.
+pub fn adapt_pixels(mut px: Vec<u8>, pal: AppTheme) {
+    let br = lin_to_srgb_byte(pal.bg.r).to_f32()
+    let bg = lin_to_srgb_byte(pal.bg.g).to_f32()
+    let bb = lin_to_srgb_byte(pal.bg.b).to_f32()
+    let fr = lin_to_srgb_byte(pal.text.r).to_f32()
+    let fg = lin_to_srgb_byte(pal.text.g).to_f32()
+    let fb = lin_to_srgb_byte(pal.text.b).to_f32()
+    let ar = lin_to_srgb_byte(pal.accent.r).to_f32()
+    let ag = lin_to_srgb_byte(pal.accent.g).to_f32()
+    let ab = lin_to_srgb_byte(pal.accent.b).to_f32()
+    let n = px.len() / 4
+    let i: u64 = 0
+    while i < n {
+        let at = i * 4
+        let r = px[at].to_f32()
+        let g = px[at + 1].to_f32()
+        let b = px[at + 2].to_f32()
+        let l = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+        let dr = br + (fr - br) * l
+        let dg = bg + (fg - bg) * l
+        let db = bb + (fb - bb) * l
+        let mix = 0.20 + 0.24 * l
+        let tr = dr + (ar - dr) * mix
+        let tg = dg + (ag - dg) * mix
+        let tb = db + (ab - db) * mix
+        px[at] = clamp_byte(r * 0.28 + tr * 0.72)
+        px[at + 1] = clamp_byte(g * 0.28 + tg * 0.72)
+        px[at + 2] = clamp_byte(b * 0.28 + tb * 0.72)
+        i += 1
+    }
+}
+
+test "adapt_pixels pulls a grey image toward the theme accent" {
+    let pal = theme_palette(0u64)
+    let px: Vec<u8> = [128u8, 128u8, 128u8, 255u8, 200u8, 200u8, 200u8, 255u8]
+    adapt_pixels(mut px, pal)
+    assert px.len() == 8
+    // the pixel's channels are no longer equal: the warm amber accent + zinc bg tint it
+    assert px[0] != px[1] || px[1] != px[2]
+}
+
+test "parse color map reads quoted toml values" {
+    let m = parse_color_map("accent = \"#e75a50\"\nbackground = '#1B1B1B'\nmode = \"dark\"\n[colors]\nignored = \"#000000\"\n")
+    assert (m.get("accent") ?? "") == "#e75a50"
+    assert (m.get("background") ?? "") == "#1B1B1B"
+    assert (m.get("mode") ?? "") == "dark"
+    assert (m.get("ignored") ?? "") == "#000000"
+}
+
+test "hex parsing and palette fallback produce a dark theme" {
+    assert parse_hex("#1B1B1B") == Option.Some(0x1B1B1Bu32)
+    assert parse_hex("#fff") == Option.Some(0xFFFFFFu32)
+    assert parse_hex("red") is .None
+    let m = parse_color_map("background = \"#1B1B1B\"\nforeground = \"#efebdc\"\naccent = \"#e75a50\"\nmuted = \"#89856b\"\nlighter_background = \"#262626\"\nmode = \"dark\"\n")
+    let p = palette_from_map(m)
+    assert p.light == false
+    assert p.accent.r > 0.0
+}
+
+test "page var parser reads marketplace css vars" {
+    let html = "<style>:root{--p-background: #1b1b1b; --p-foreground: #efebdc; --p-accent: #e75a50; --p-lighter-background: #262626;}</style>"
+    let m = parse_page_map(html)
+    assert (m.get("background") ?? "") == "#1b1b1b"
+    assert (m.get("foreground") ?? "") == "#efebdc"
+    assert (m.get("lighter_background") ?? "") == "#262626"
+}
+
+test "pulled background path uses the selected index" {
+    let bgs: Vec<str> = ["a", "b"]
+    let t = PulledTheme {
+        slug: "demo", name: "Demo", source: "", dir: "/tmp/demo",
+        backgrounds: move bgs, bg: 1u64, palette: theme_palette(0u64),
+    }
+    assert pulled_bg_path(t) == "/tmp/demo/backgrounds/b.jpg"
+}

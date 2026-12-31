@@ -1,0 +1,405 @@
+/// Whisper word-timing → LRC lines (local STT for the music player).
+///
+/// Ported from the author's brut-studio whisper pipeline: whisper-cli
+/// `-ojf` JSON has subword tokens with offsets (ms) and `t_dtw` (centiseconds,
+/// -1 when absent). A token whose text starts with a space begins a word; one
+/// without it continues a word (or attaches punctuation). Special `[_BEG_]` /
+/// `[_TT_n]` tokens and ♪ symbols are dropped. Words are grouped into lyric
+/// lines by the segment boundaries(offsets) or by gaps, then rendered as LRC
+/// with enhanced `<mm:ss.xx>` word tags so the player can highlight words.
+namespace music_player_local
+
+@derive(std.Json)
+struct WhisperDoc {
+    transcription: Vec<WhisperSeg> = []
+}
+
+@derive(std.Json)
+struct WhisperSeg {
+    offsets: WhisperOffsets = WhisperOffsets {}
+    text: str = ""
+    tokens: Vec<WhisperTok> = []
+}
+
+@derive(std.Json, Copy)
+struct WhisperOffsets {
+    from: i64 = 0
+    to: i64 = 0
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct WhisperTok {
+    text: str = ""
+    offsets: WhisperOffsets = WhisperOffsets {}
+    p: f64 = 0.0
+    t_dtw: i64 = -1
+}
+
+struct Word {
+    text: str
+    start_ms: u64
+    end_ms: u64
+}
+
+pub struct LrcLine {
+    pub start_ms: u64
+    pub text: str
+    pub words: Vec<Word>
+}
+
+priv fn has_word_rune(s: str) -> bool {
+    for c in s.chars() {
+        if c >= 48u32 && c <= 57u32 { return true }
+        if c >= 65u32 && c <= 90u32 { return true }
+        if c >= 97u32 && c <= 122u32 { return true }
+        if c >= 192u32 { return true }
+    }
+    false
+}
+
+priv fn is_punct_only(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for c in s.chars() {
+        if c == 8230u32 { continue }
+        if c == 34u32 || c == 39u32 || c == 44u32 || c == 46u32 || c == 63u32 || c == 33u32 || c == 59u32 || c == 58u32 || c == 45u32 || c == 40u32 || c == 41u32 || c == 93u32 || c == 91u32 { continue }
+        return false
+    }
+    true
+}
+
+/// Removes whisper control tokens `[...]` and trims spaces / note symbols.
+priv fn clean_token(raw: str) -> (str, bool) {
+    let keep = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == 91u8 {
+            // skip a bracketed control token `[...]` when its `]` is present
+            let j = i + 1
+            while j < raw.len() && raw.byte(j) != 93u8 { j += 1 }
+            if j < raw.len() {
+                i = j + 1
+                continue
+            }
+        }
+        if c == 0xe2u8 && i + 2 < raw.len() && raw.byte(i + 1) == 0x99u8 && raw.byte(i + 2) == 0xaau8 { i += 3; continue }
+        std.bytes.Bytes.push_byte(mut keep, c)
+        i += 1
+    }
+    let out = keep.into_str_lossy()
+    let t = out.trim()
+    let cleaned = t.clone()
+    let ok = cleaned.len() > 0
+    (cleaned, ok)
+}
+
+priv fn tok_start(t: WhisperTok) -> u64 {
+    if t.t_dtw >= 0 { (t.t_dtw * 10).to_u64() } else if t.offsets.from > 0 { t.offsets.from.to_u64() } else { 0u64 }
+}
+
+priv fn tok_end(t: WhisperTok) -> u64 {
+    if t.offsets.to > 0 { t.offsets.to.to_u64() } else { tok_start(t) }
+}
+
+/// Merges whisper tokens into words (leading-space rule), ported from brut-studio.
+/// A bracketed annotation whisper emits for non-sung audio (`[music]`) is skipped.
+priv fn words_from_doc(doc: WhisperDoc) -> Vec<Word> {
+    let words = Vec.with_capacity<Word>(doc.transcription.len() * 8)
+    let cur_text = ""
+    let cur_start: u64 = 0
+    let cur_end: u64 = 0
+    let have = false
+    let in_ann = false
+    for seg in doc.transcription {
+        for tok in seg.tokens {
+            let (trimmed, ok) = clean_token(tok.text)
+            if !ok { continue }
+            // Whisper annotates non-sung audio as separate `[`, `word`, `]` tokens.
+            if in_ann {
+                if trimmed.contains("]") { in_ann = false }
+                continue
+            }
+            if trimmed.len() > 0 && trimmed.byte(0) == 91u8 {
+                if trimmed.len() > 1 && trimmed.byte(trimmed.len() - 1) == 93u8 { continue }
+                in_ann = true
+                continue
+            }
+            let wordy = has_word_rune(trimmed)
+            let starts_word = tok.text.len() > 0 && tok.text.byte(0) == 32u8
+            if !wordy {
+                if have && is_punct_only(trimmed) { cur_text.push(trimmed) }
+                continue
+            }
+            if starts_word || !have {
+                if have && cur_text.len() > 0 {
+                    let fin = if cur_end > cur_start + 150u64 { cur_end } else { cur_start + 150u64 }
+                    words.push(Word { text: cur_text.clone(), start_ms: cur_start, end_ms: fin })
+                }
+                cur_text = ""
+                cur_text.push(trimmed)
+                cur_start = tok_start(tok)
+                cur_end = tok_end(tok)
+                have = true
+                continue
+            }
+            cur_text.push(trimmed)
+            let e = tok_end(tok)
+            if e > cur_end { cur_end = e }
+        }
+    }
+    if have && cur_text.len() > 0 {
+        let fin = if cur_end > cur_start + 150u64 { cur_end } else { cur_start + 150u64 }
+        words.push(Word { text: cur_text.clone(), start_ms: cur_start, end_ms: fin })
+    }
+    words
+}
+
+/// Drops bracketed annotations like "(upbeat music)" that whisper emits for non-sung audio.
+priv fn strip_annotations(words: [Word]) -> Vec<Word> {
+    let out = Vec.with_capacity<Word>(words.len())
+    // A bracketed annotation may span several words: drop from the word that opens with
+    // `(`/`[` through the one that ends with `)`/`]`.
+    let in_paren = false
+    let in_bracket = false
+    for w in words {
+        let t = w.text.trim()
+        let opens_paren = t.len() > 0 && (t.byte(0) == 40u8 || t.byte(0) == 91u8)
+        let closes_paren = t.len() > 0 && (t.byte(t.len() - 1) == 41u8 || t.byte(t.len() - 1) == 93u8)
+        if !in_paren && !in_bracket {
+            if t.len() >= 2 && opens_paren && closes_paren { continue }
+            if opens_paren && !closes_paren {
+                if t.byte(0) == 40u8 { in_paren = true } else { in_bracket = true }
+                continue
+            }
+            out.push(w.clone())
+        } else {
+            if closes_paren {
+                in_paren = false
+                in_bracket = false
+            }
+        }
+    }
+    out
+}
+
+priv fn pad2(mut s: str, n: u64) {
+    if n < 10 { s.push("0") }
+    std.text.push_u64(mut s, n)
+}
+
+priv fn stamp(ms: u64) -> str {
+    let total_s = ms / 1000
+    let m = total_s / 60
+    let s = total_s % 60
+    let cs = (ms % 1000) / 10
+    let out = "["
+    pad2(mut out, m)
+    out.push(":")
+    pad2(mut out, s)
+    out.push(".")
+    pad2(mut out, cs)
+    out.push("]")
+    out
+}
+
+/// Renders lines as enhanced LRC: `[mm:ss.xx]<mm:ss.xx>word <mm:ss.xx>word`.
+priv fn lines_to_lrc(lines: [LrcLine]) -> str {
+    let out = ""
+    for ln in lines {
+        if ln.words.len() == 0 {
+            out.push(stamp(ln.start_ms))
+            out.push(" ")
+            out.push(ln.text)
+            out.push("\n")
+            continue
+        }
+        out.push(stamp(ln.start_ms))
+        for i in 0..ln.words.len() {
+            let w = ln.words[i]
+            let tag = stamp(w.start_ms)
+            // inline <mm:ss.xx>
+            out.push("<")
+            out.push(tag[1..tag.len() - 1])
+            out.push(">")
+            out.push(w.text)
+            if i + 1 < ln.words.len() { out.push(" ") }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Shell script (`$1` source audio, `$2` work dir, `$3` model path) that turns the
+/// source into 16 kHz mono PCM WAV with ffmpeg and runs whisper-cli `-ojf` on it,
+/// marking completion with `done` / `failed` files in the work dir.
+pub fn stt_script() -> str {
+    let s = "#!/bin/sh\n"
+    s.push("PATH=\"/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin:$$PATH\"\n")
+    s.push("src=\"$$1\"; out=\"$$2\"; model=\"$$3\"; whisper=\"$$4\"\n")
+    s.push("if [ -z \"$$whisper\" ]; then whisper=\"whisper-cli\"; fi\n")
+    // DTW alignment-head preset must match the model family (base.en, small.en, large.v3.turbo, ...).
+    s.push("case \"$$model\" in\n")
+    s.push("  *large-v3-turbo*) dtw=\"large.v3.turbo\" ;;\n")
+    s.push("  *large-v3*) dtw=\"large.v3\" ;;\n")
+    s.push("  *large-v2*) dtw=\"large.v2\" ;;\n")
+    s.push("  *large-v1*) dtw=\"large.v1\" ;;\n")
+    s.push("  *small.en*) dtw=\"small.en\" ;;\n")
+    s.push("  *small*) dtw=\"small\" ;;\n")
+    s.push("  *medium.en*) dtw=\"medium.en\" ;;\n")
+    s.push("  *medium*) dtw=\"medium\" ;;\n")
+    s.push("  *tiny.en*) dtw=\"tiny.en\" ;;\n")
+    s.push("  *tiny*) dtw=\"tiny\" ;;\n")
+    s.push("  *base.en*) dtw=\"base.en\" ;;\n")
+    s.push("  *) dtw=\"base\" ;;\n")
+    s.push("esac\n")
+    s.push("wav=\"$$out/in.wav\"\n")
+    // macOS ships /usr/bin/afconvert (CoreAudio): decode mp3/flac/m4a/wav to 16 kHz mono WAV.
+    s.push("if /usr/bin/afconvert -f WAVE -d LEI16@16000 -c 1 \"$$src\" \"$$wav\" >\"$$out/err.txt\" 2>&1; then\n")
+    s.push("  input=\"$$wav\"\n")
+    s.push("else\n")
+    s.push("  input=\"$$src\"\n")
+    s.push("fi\n")
+    s.push("if ! \"$$whisper\" -m \"$$model\" -f \"$$input\" -l en -ojf -of \"$$out/out\" -t 8 -nfa -dtw \"$$dtw\" >>\"$$out/err.txt\" 2>&1; then echo fail > \"$$out/failed\"; exit 1; fi\n")
+    s.push("rm -f \"$$wav\"\n")
+    s.push("echo ok > \"$$out/done\"\n")
+    s
+}
+
+/// Locates a whisper ggml model: `SO7O_MUSIC_STT_MODEL` (legacy `EARL_STT_MODEL`),
+/// the bundled app model, the player cache, or Application Support models.
+pub fn find_model() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let env_model = match std.sys.Env.var("SO7O_MUSIC_STT_MODEL") { .Some(v) => v, .None => std.sys.Env.var("EARL_STT_MODEL") ?? "" }
+    if env_model.len() > 0 { return Option.Some(env_model) }
+    let names = ["ggml-base.en-q5_1.bin", "ggml-small.en-q5_1.bin", "ggml-large-v3-turbo-q5_0.bin"]
+    // Bundled model inside the app bundle (Contents/Resources/models) — fully offline default.
+    let argv0 = match std.os.argv0_bytes() {
+        .Some(b) => b.into_str_lossy()
+        .None => ""
+    }
+    let slash: u64 = 0
+    let has_slash = false
+    for i in 0..argv0.len() {
+        if argv0.byte(i) == 47u8 { slash = i; has_slash = true }
+    }
+    if has_slash {
+        let dir = argv0[0..slash].clone()
+        for n in names {
+            let p = "$dir/../Resources/models/$n"
+            if std.sys.Fs.exists(p) ?? false { return Option.Some(p) }
+        }
+    }
+    // Development layout (repo checkout).
+    for n in names {
+        let p = "apps/music-player-local/assets/models/$n"
+        if std.sys.Fs.exists(p) ?? false { return Option.Some(p) }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return Option.None }
+    let dirs = ["$home/.cache/so7o-music/models", "$home/Library/Application Support/So7o Music/models"]
+    for d in dirs {
+        for n in names {
+            let p = "$d/$n"
+            if std.sys.Fs.exists(p) ?? false { return Option.Some(p) }
+        }
+    }
+    Option.None
+}
+
+/// One LRC line per whisper segment (segments follow phrase boundaries whisper picks),
+/// with the segment's own words kept for enhanced word timing.
+pub fn lines_from_doc(doc: WhisperDoc) -> Vec<LrcLine> {
+    let lines = Vec.with_capacity<LrcLine>(doc.transcription.len())
+    let prev_text = ""
+    let run: u64 = 0
+    for seg in doc.transcription {
+        let ws = words_from_doc(WhisperDoc { transcription: [seg.clone()] })
+        if ws.len() == 0 { continue }
+        let kept = strip_annotations(ws.view_of())
+        if kept.len() == 0 { continue }
+        let text = ""
+        for i in 0..kept.len() {
+            if i > 0 { text.push(" ") }
+            text.push(kept[i].text)
+        }
+        // Whisper can loop on one sung phrase (dozens of identical segments); cap
+        // consecutive identical lines at three so the lyric sheet stays readable.
+        if text == prev_text {
+            run += 1
+        } else {
+            prev_text = text.clone()
+            run = 0
+        }
+        if run >= 3 { continue }
+        let start = kept[0].start_ms
+        lines.push(LrcLine { start_ms: start, text: move text, words: move kept })
+    }
+    lines
+}
+
+/// Convenience: whisper JSON → LRC text (empty when nothing usable was heard).
+pub fn whisper_json_to_lrc(json: str) -> str {
+    let doc: Option<WhisperDoc> = try { Option.Some(std.json.decode<WhisperDoc>(json)?) } catch { std.json.Bad => Option.None }
+    match doc {
+        .Some(d) => {
+            let lines = lines_from_doc(d)
+            lines_to_lrc(lines.view_of())
+        }
+        .None => ""
+    }
+}
+
+test "clean_token drops whisper control tokens" {
+    let (a, oka) = clean_token("[_BEG_]")
+    assert !oka
+    let (b, okb) = clean_token(" (")
+    assert okb && b == "("
+    let (c, okc) = clean_token("♪")
+    assert !okc
+    let (d, okd) = clean_token("hello")
+    assert okd && d == "hello"
+}
+
+test "words merge by the leading-space rule and keep dtw times" {
+    let doc = WhisperDoc {
+        transcription: [
+            WhisperSeg {
+                tokens: [
+                    WhisperTok { text: "[_BEG_]", offsets: WhisperOffsets { from: 0, to: 0 }, t_dtw: -1 },
+                    WhisperTok { text: " Hello", offsets: WhisperOffsets { from: 1000, to: 1400 }, t_dtw: 100 },
+                    WhisperTok { text: " there", offsets: WhisperOffsets { from: 1500, to: 1900 }, t_dtw: 150 },
+                    WhisperTok { text: ",", offsets: WhisperOffsets { from: 1900, to: 1900 }, t_dtw: -1 },
+                    WhisperTok { text: " my", offsets: WhisperOffsets { from: 2000, to: 2400 }, t_dtw: 200 },
+                    WhisperTok { text: " friend", offsets: WhisperOffsets { from: 2400, to: 2900 }, t_dtw: 240 },
+                ]
+            }
+        ]
+    }
+    let w = words_from_doc(doc)
+    assert w.len() == 4
+    assert w[0].text == "Hello"
+    assert w[0].start_ms == 1000
+    assert w[1].text == "there,"
+    assert w[2].text == "my"
+    assert w[3].text == "friend"
+    assert w[3].start_ms == 2400
+}
+
+test "lines render enhanced LRC with word tags" {
+    let ws: Vec<Word> = []
+    ws.push(Word { text: "Hello", start_ms: 1000, end_ms: 1400 })
+    ws.push(Word { text: "world", start_ms: 1400, end_ms: 1900 })
+    let lines: Vec<LrcLine> = []
+    lines.push(LrcLine { start_ms: 1000, text: "Hello world", words: move ws })
+    let lrc = lines_to_lrc(lines.view_of())
+    assert lrc.contains("[00:01.00]<00:01.00>Hello <00:01.40>world")
+}
+
+test "annotations like (upbeat music) are dropped" {
+    let ws: Vec<Word> = []
+    ws.push(Word { text: "(upbeat", start_ms: 0, end_ms: 300 })
+    ws.push(Word { text: "music)", start_ms: 300, end_ms: 900 })
+    ws.push(Word { text: "real", start_ms: 2000, end_ms: 2400 })
+    let kept: Vec<Word> = strip_annotations(ws.view_of())
+    assert kept.len() == 1 && kept[0].text == "real"
+}

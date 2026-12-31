@@ -1,0 +1,267 @@
+/// Saved local playlists persisted as a small text file
+/// (`$HOME/.config/so7o-music/playlists.txt`).
+///
+/// Format:  `[playlist]` then `name=<name>` and one `path=<abs audio path>` per track.
+/// No JSON encoder is needed and the file stays readable and recoverable by hand.
+namespace music_player_local
+
+pub struct Playlist {
+    pub name: str
+    pub paths: Vec<str>
+}
+
+pub fn playlists_file() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return "" }
+    "$home/.config/so7o-music/playlists.txt"
+}
+
+/// Serializes playlists back to the line format above.
+pub fn playlists_text(list: [Playlist]) -> str {
+    let out = ""
+    for pl in list {
+        out.push("[playlist]\n")
+        out.push("name=")
+        out.push(pl.name)
+        out.push("\n")
+        for p in pl.paths {
+            out.push("path=")
+            out.push(p)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// Parses the line format, skipping malformed lines and duplicate track paths.
+pub fn parse_playlists(text: str) -> Vec<Playlist> {
+    let out: Vec<Playlist> = []
+    let cur_name = ""
+    let cur_paths: Vec<str> = []
+    let has = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.len() == 0 { continue }
+        if line == "[playlist]" {
+            if has && cur_name.len() > 0 {
+                out.push(Playlist { name: cur_name.clone(), paths: std.mem.take(mut cur_paths) })
+            }
+            cur_name = ""
+            cur_paths = []
+            has = true
+            continue
+        }
+        if !has { continue }
+        if line.starts_with("name=") {
+            cur_name = line["name=".len()..].trim().clone()
+        } else if line.starts_with("path=") {
+            let p = line["path=".len()..].trim().clone()
+            if p.len() == 0 { continue }
+            let dup = false
+            for q in cur_paths { if q == p { dup = true } }
+            if !dup { cur_paths.push(p) }
+        }
+    }
+    if has && cur_name.len() > 0 {
+        out.push(Playlist { name: move cur_name, paths: move cur_paths })
+    }
+    out
+}
+
+pub fn load_playlists() -> Vec<Playlist> needs { std.sys.Env, std.sys.Fs } {
+    let file = playlists_file()
+    if file.len() == 0 { return [] }
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(file)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    match text {
+        .Some(t) => parse_playlists(t)
+        .None => []
+    }
+}
+
+pub fn save_playlists(list: [Playlist]) needs { std.sys.Env, std.sys.Fs } {
+    let file = playlists_file()
+    if file.len() == 0 { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return }
+    let _: Option<()> = try { std.sys.Fs.make_dir_all("$home/.config/so7o-music")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    let _: Option<()> = try { std.sys.write_text(file, playlists_text(list))?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+/// Last opened folder path stored beside the playlists so the player reopens it.
+pub fn last_folder_file() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return "" }
+    "$home/.config/so7o-music/local-folder.txt"
+}
+
+pub fn load_last_folder() -> str needs { std.sys.Env, std.sys.Fs } {
+    let file = last_folder_file()
+    if file.len() == 0 { return "" }
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(file)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    match text {
+        .Some(t) => t.trim().clone()
+        .None => ""
+    }
+}
+
+pub fn save_last_folder(dir: str) needs { std.sys.Env, std.sys.Fs } {
+    let file = last_folder_file()
+    if file.len() == 0 || dir.len() == 0 { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return }
+    let _: Option<()> = try { std.sys.Fs.make_dir_all("$home/.config/so7o-music")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    let _: Option<()> = try { std.sys.write_text(file, "$dir\n")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+
+
+/// Wallpaper blend strength (0..100 percent, 0 hides the wallpaper) persisted at
+/// `$HOME/.config/so7o-music/bg-opacity.txt`.
+pub fn bg_opacity_file() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return "" }
+    "$home/.config/so7o-music/bg-opacity.txt"
+}
+
+pub fn load_bg_opacity() -> f32 needs { std.sys.Env, std.sys.Fs } {
+    let file = bg_opacity_file()
+    if file.len() == 0 { return 0.30 }
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(file)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    let t = match text { .Some(v) => v.trim().clone(), .None => return 0.30 }
+    let pct: u64 = 0
+    let digits: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c >= 48u8 && c <= 57u8 {
+            if digits < 3 {
+                pct = pct * 10 + (c - 48u8).to_u64()
+                digits += 1
+            }
+        } else { break }
+    }
+    if digits == 0 { return 0.30 }
+    let clamped = std.num.min(pct, 100u64)
+    clamped.to_f32() / 100.0
+}
+
+pub fn save_bg_opacity(v: f32) needs { std.sys.Env, std.sys.Fs } {
+    let file = bg_opacity_file()
+    if file.len() == 0 { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return }
+    let clamped = if std.f32.is_finite(v) { std.f32.max(0.0, std.f32.min(1.0, v)) } else { 0.30 }
+    let pct = (clamped * 100.0).to_u64()
+    let out = ""
+    std.text.push_u64(mut out, pct)
+    out.push("\n")
+    let _: Option<()> = try { std.sys.Fs.make_dir_all("$home/.config/so7o-music")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    let _: Option<()> = try { std.sys.write_text(file, out)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+
+/// Selected background stem for a built-in Omarchy theme (`bg-theme-<slug>.txt`).
+pub fn load_theme_bg_sel(slug: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let file = theme_bg_sel_file(slug)
+    if file.len() == 0 { return "" }
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(file)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    match text { .Some(t) => t.trim().clone(), .None => "" }
+}
+
+pub fn save_theme_bg_sel(slug: str, stem: str) needs { std.sys.Env, std.sys.Fs } {
+    let file = theme_bg_sel_file(slug)
+    if file.len() == 0 || stem.len() == 0 { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return }
+    let _: Option<()> = try { std.sys.Fs.make_dir_all("$home/.config/so7o-music")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    let _: Option<()> = try { std.sys.write_text(file, "$stem\n")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+priv fn theme_bg_sel_file(slug: str) -> str needs { std.sys.Env } {
+    if slug.len() == 0 { return "" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return "" }
+    "$home/.config/so7o-music/bg-theme-$slug.txt"
+}
+
+/// Persisted theme id (`$HOME/.config/so7o-music/theme.txt`).
+pub fn theme_file() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return "" }
+    "$home/.config/so7o-music/theme.txt"
+}
+
+pub fn load_theme_id() -> str needs { std.sys.Env, std.sys.Fs } {
+    let file = theme_file()
+    if file.len() == 0 { return "" }
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(file)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    match text {
+        .Some(t) => t.trim().clone()
+        .None => ""
+    }
+}
+
+pub fn save_theme_id(id: str) needs { std.sys.Env, std.sys.Fs } {
+    let file = theme_file()
+    if file.len() == 0 || id.len() == 0 { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return }
+    let _: Option<()> = try { std.sys.Fs.make_dir_all("$home/.config/so7o-music")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    let _: Option<()> = try { std.sys.write_text(file, "$id\n")?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+test "theme id round-trips validation" {
+    assert theme_index("blood-dark") == Option.Some(0u64)
+    assert theme_index("blood-dark-red") == Option.Some(1u64)
+    assert theme_index("blood-light") == Option.Some(2u64)
+    assert theme_index("github-dark") == Option.Some(3u64)
+    assert theme_index("nope-theme") is .None
+    assert theme_id(0u64) == "blood-dark"
+    assert theme_label(0u64) == "Blood Dark"
+    assert theme_label(1u64) == "Blood Dark Red"
+    assert theme_label(23u64) == "Catppuccin Latte"
+    assert THEME_COUNT == 46u64
+    assert THEME_DEFAULT_COUNT == 3u64
+    assert THEME_CURATED_COUNT == 20u64
+    assert THEME_OMARCHY_COUNT == 23u64
+    assert theme_is_light(2u64) == true
+    assert theme_is_light(1u64) == false
+    assert theme_is_light(0u64) == false
+    assert theme_wallpaper_slug(23u64) == "catppuccin-latte"
+    assert theme_wallpaper_slug(3u64) == ""
+}
+
+/// True when playlist `pl` already contains `path`.
+pub fn playlist_has(pl: Playlist, path: str) -> bool {
+    for p in pl.paths { if p == path { return true } }
+    false
+}
+
+test "playlists round-trip through the line format" {
+    let list: Vec<Playlist> = []
+    let paths: Vec<str> = ["/music/a.mp3", "/music/b.mp3"]
+    list.push(Playlist { name: "Road Trip", paths: move paths })
+    let text = playlists_text(list.view_of())
+    let back = parse_playlists(text)
+    assert back.len() == 1
+    assert back[0].name == "Road Trip"
+    assert back[0].paths.len() == 2
+    assert back[0].paths[0] == "/music/a.mp3"
+    assert back[0].paths[1] == "/music/b.mp3"
+}
+
+test "playlist_has checks membership" {
+    let paths: Vec<str> = ["/m/a.mp3"]
+    let pl = Playlist { name: "Mix", paths: move paths }
+    assert playlist_has(pl, "/m/a.mp3")
+    assert !playlist_has(pl, "/m/b.mp3")
+}
+
+test "parse_playlists skips junk and duplicate paths" {
+    let text = "junk\n[playlist]\nname=Late Night\npath=/m/a.mp3\npath=/m/a.mp3\npath=\n[playlist]\nname=Empty\n[playlist]\npath=/m/orphan.mp3\n"
+    let list = parse_playlists(text)
+    assert list.len() == 2
+    assert list[0].name == "Late Night"
+    assert list[0].paths.len() == 1
+    assert list[1].name == "Empty"
+    assert list[1].paths.len() == 0
+}

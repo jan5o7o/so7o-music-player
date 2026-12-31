@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+<defs>
+<linearGradient id="base" x1="0" y1="0" x2="0.35" y2="1"><stop offset="0" stop-color="#070B18"/><stop offset="1" stop-color="#070B18"/></linearGradient>
+<radialGradient id="vig" cx="0.5" cy="0.45" r="0.75"><stop offset="0.55" stop-color="#000000" stop-opacity="0"/><stop offset="1" stop-color="#000000" stop-opacity="0.55"/></radialGradient>
+<filter id="soft" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="70"/></filter>
+<filter id="soft2" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="42"/></filter>
+</defs>
+<rect width="1280" height="720" fill="url(#base)"/>
+<ellipse cx="880" cy="220" rx="440" ry="300" fill="#3B6FD4" opacity="0.45" filter="url(#soft)"/>
+<ellipse cx="300" cy="600" rx="480" ry="300" fill="#1B2E63" opacity="0.55" filter="url(#soft)"/>
+<ellipse cx="640" cy="380" rx="300" ry="200" fill="#58A6FF" opacity="0.16" filter="url(#soft2)"/>
+<circle cx="900" cy="310" r="116" fill="none" stroke="#7FB2FF" stroke-opacity="0.080" stroke-width="1.4"/>
+<circle cx="900" cy="310" r="162" fill="none" stroke="#7FB2FF" stroke-opacity="0.080" stroke-width="1.4"/>
+<circle cx="900" cy="310" r="208" fill="none" stroke="#7FB2FF" stroke-opacity="0.080" stroke-width="1.4"/>
+<circle cx="900" cy="310" r="254" fill="none" stroke="#7FB2FF" stroke-opacity="0.080" stroke-width="1.4"/>
+<circle cx="900" cy="310" r="300" fill="none" stroke="#7FB2FF" stroke-opacity="0.080" stroke-width="1.4"/>
+<circle cx="900" cy="310" r="346" fill="none" stroke="#7FB2FF" stroke-opacity="0.080" stroke-width="1.4"/>
+<circle cx="900" cy="310" r="392" fill="none" stroke="#7FB2FF" stroke-opacity="0.080" stroke-width="1.4"/>
+<circle cx="900" cy="310" r="438" fill="none" stroke="#7FB2FF" stroke-opacity="0.080" stroke-width="1.4"/>
+<circle cx="900" cy="310" r="484" fill="none" stroke="#7FB2FF" stroke-opacity="0.080" stroke-width="1.4"/>
+<circle cx="900" cy="310" r="530" fill="none" stroke="#7FB2FF" stroke-opacity="0.080" stroke-width="1.4"/>
+<path d="M0 562 C 358 432, 666 677, 1280 475" fill="none" stroke="#7FB2FF" stroke-opacity="0.22" stroke-width="2"/>
+<path d="M0 619 C 384 518, 742 720, 1280 547" fill="none" stroke="#7FB2FF" stroke-opacity="0.12" stroke-width="1.4"/>
+<rect width="1280" height="720" fill="url(#vig)"/>
+</svg>

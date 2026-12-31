@@ -1,0 +1,424 @@
+/// App design tokens and ui.app components adapted from the BloodUI registry
+/// (https://blood-ui.com: theme, button, badge, card, progress, input, separator, tabs).
+/// BloodUI targets its own `bloodui` engine; this file carries the same shadcn-style
+/// tokens and component vocabulary as plain `ui.app` helpers so this player keeps the
+/// native `ui.app` window host, AVFoundation audio service and whisper STT pipeline.
+namespace music_player_local
+
+/// Color roles for one appearance. Same role names as BloodUI's `Theme` plus the two
+/// extra layers the three-pane layout needs (panel, hover/selected) and one warm
+/// accent reserved for playing / sung-lyric state.
+pub struct AppTheme {
+    pub light: bool
+    pub bg: ui.Color
+    pub panel: ui.Color
+    pub card: ui.Color
+    pub hover: ui.Color
+    pub selected: ui.Color
+    pub border: ui.Color
+    pub input: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub faint: ui.Color
+    pub primary: ui.Color
+    pub primary_fg: ui.Color
+    pub secondary: ui.Color
+    pub secondary_fg: ui.Color
+    pub accent: ui.Color
+    pub accent_fg: ui.Color
+    pub accent_soft: ui.Color
+    pub destructive: ui.Color
+    pub destructive_fg: ui.Color
+    pub ring: ui.Color
+}
+
+@derive(Copy, Eq)
+pub enum BtnKind { Primary, Secondary, Outline, Ghost, Destructive }
+
+@derive(Copy, Eq)
+pub enum BtnSize { Sm, Default, Lg }
+
+/// Paints one Lucide icon into its own canvas node (`icons.blood`, ISC).
+pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, name: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        paint_icon(mut c, name, size, ink)
+    }
+}
+
+/// Paints a spinning arc while a lyric transcription runs.
+pub fn spinner<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        paint_spinner(mut c, size, ink)
+    }
+}
+
+priv fn btn_colors(k: BtnKind, t: AppTheme) -> (ui.Color, ui.Color, ui.Color, f32) {
+    match k {
+        .Primary => (t.primary, t.primary_fg, t.primary, 0.0)
+        .Secondary => (t.secondary, t.secondary_fg, t.secondary, 0.0)
+        .Outline => (t.bg, t.text, t.input, 1.0)
+        .Ghost => (t.bg.with_alpha(0.0), t.text, t.bg.with_alpha(0.0), 0.0)
+        .Destructive => (t.destructive, t.destructive_fg, t.destructive, 0.0)
+    }
+}
+
+/// BloodUI `Button` (Default variant): push button that sends `msg` on click.
+pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, kind: BtnKind, t: AppTheme, move msg: Msg) {
+    button_sized(mut v, key, label, kind, .Default, t, move msg)
+}
+
+/// BloodUI `Button` with size variants (Sm 28pt / Default 34pt / Lg 40pt).
+pub fn button_sized<Msg>(mut v: ui.View<Msg>, key: str, label: str, kind: BtnKind, size: BtnSize, t: AppTheme, move msg: Msg) {
+    let (bg, fg, border, bw) = btn_colors(kind, t)
+    let h: f32 = match size { .Sm => 28.0, .Default => 34.0, .Lg => 40.0 }
+    let font_pt: f32 = match size { .Sm => 12.0, .Default => 13.0, .Lg => 14.0 }
+    let (pad_x, radius): (f32, f32) = match size { .Sm => (10.0, 6.0), .Default => (14.0, 8.0), .Lg => (20.0, 8.0) }
+    let hover: Option<ui.Color> = if kind == .Ghost { .Some(t.hover) } else { .Some(ui.Color.over_srgb(bg, fg, 0.10)) }
+    let pressed: Option<ui.Color> = if kind == .Ghost { .Some(t.selected) } else { .Some(ui.Color.over_srgb(bg, fg, 0.18)) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: hover
+        pressed_bg: pressed
+        color: .Some(fg)
+        border_w: bw
+        border: .Some(border)
+        radius
+        pad: ui.Insets.xy(pad_x, 0.0)
+        font: ui.Font.aligned(font_pt, ui.FACE_MEDIUM, .Center)
+        text_trim: .Cap
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: h }, st, move msg)
+}
+
+/// Full-width BloodUI `Button` with a leading Lucide glyph and centered label
+/// (sidebar actions and the primary "Play all" action).
+pub fn button_wide_icon<Msg>(mut v: ui.View<Msg>, key: str, label: str, icon_name: str, kind: BtnKind, t: AppTheme, move msg: Msg) {
+    let (bg, fg, border, bw) = btn_colors(kind, t)
+    let hover: Option<ui.Color> = if kind == .Ghost { .Some(t.hover) } else { .Some(ui.Color.over_srgb(bg, fg, 0.10)) }
+    let pressed: Option<ui.Color> = if kind == .Ghost { .Some(t.selected) } else { .Some(ui.Color.over_srgb(bg, fg, 0.18)) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: hover
+        pressed_bg: pressed
+        color: .Some(fg)
+        border_w: bw
+        border: .Some(border)
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 0.0)
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        text_trim: .Cap
+    })
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "i", icon_name, 16.0, fg)
+        v.text("t", label, v.style(ui.Style {
+            font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center),
+            color: .Some(fg),
+            text_trim: .Cap,
+        }))
+    }
+}
+
+/// Square icon button with a Lucide glyph instead of a text label (`label` is the
+/// accessible name). `size` is the hit target; the glyph is 16pt.
+pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, icon_name: str, label: str, kind: BtnKind, t: AppTheme, move msg: Msg) {
+    let (bg, fg, border, bw) = btn_colors(kind, t)
+    let hover: Option<ui.Color> = if kind == .Ghost { .Some(t.hover) } else { .Some(ui.Color.over_srgb(bg, fg, 0.10)) }
+    let pressed: Option<ui.Color> = if kind == .Ghost { .Some(t.selected) } else { .Some(ui.Color.over_srgb(bg, fg, 0.18)) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: hover
+        pressed_bg: pressed
+        color: .Some(fg)
+        border_w: bw
+        border: .Some(border)
+        radius: 8.0
+        pad: ui.Insets.zero()
+    })
+    v.col(key, ui.Box { style: st, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        icon(mut v, "g", icon_name, 16.0, fg)
+    }
+}
+
+/// Compact ghost icon control used inside dense list rows (24pt target).
+pub fn row_icon<Msg>(mut v: ui.View<Msg>, key: str, icon_name: str, label: str, t: AppTheme, ink: ui.Color, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .None
+        hover_bg: .Some(t.hover)
+        pressed_bg: .Some(t.selected)
+        radius: 5.0
+        pad: ui.Insets.zero()
+    })
+    v.col(key, ui.Box { style: st, w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        icon(mut v, "g", icon_name, 14.0, ink)
+    }
+}
+
+/// BloodUI `Badge`: compact pill label. Tones map onto the app palette.
+pub fn badge<Msg>(mut v: ui.View<Msg>, key: str, label: str, bg: ui.Color, fg: ui.Color, border: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(border)
+        radius: 999.0
+        pad: ui.Insets.xy(7.0, 1.5)
+        font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(fg)
+        text_trim: .Cap
+    })
+    v.text(key, label, st)
+}
+
+
+/// BloodUI `Button` with a leading Lucide glyph, hugging its content (header actions).
+pub fn button_icon<Msg>(mut v: ui.View<Msg>, key: str, label: str, icon_name: str, kind: BtnKind, t: AppTheme, move msg: Msg) {
+    let (bg, fg, border, bw) = btn_colors(kind, t)
+    let hover: Option<ui.Color> = if kind == .Ghost { .Some(t.hover) } else { .Some(ui.Color.over_srgb(bg, fg, 0.10)) }
+    let pressed: Option<ui.Color> = if kind == .Ghost { .Some(t.selected) } else { .Some(ui.Color.over_srgb(bg, fg, 0.18)) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: hover
+        pressed_bg: pressed
+        color: .Some(fg)
+        border_w: bw
+        border: .Some(border)
+        radius: 8.0
+        pad: ui.Insets.xy(14.0, 0.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "i", icon_name, 15.0, fg)
+        v.text("t", label, v.style(ui.Style {
+            font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center),
+            color: .Some(fg),
+            text_trim: .Cap,
+        }))
+    }
+}
+
+priv const SLIDER_THUMB: f32 = 16.0
+priv const SLIDER_HEIGHT: f32 = 24.0
+priv const SLIDER_TRACK: f32 = 4.0
+
+/// BloodUI `Progress`-style horizontal slider, themed with `AppTheme` (the pkg/ui kit
+/// slider paints its fill in the default red accent). Pointer drag scrubs continuously;
+/// arrow/page/home/end keys step the focused slider.
+pub fn slider<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: f32,
+    spec: ui.kit.SliderSpec,
+    t: AppTheme,
+    on_change: |f32| -> Msg,
+) {
+    let width = if std.f32.is_finite(spec.width) && spec.width > 0.0 { std.num.max<f32>(spec.width, SLIDER_THUMB) } else { 180.0 }
+    let ratio = ui.kit.slider_ratio(value, spec)
+    let travel = width - SLIDER_THUMB
+    let thumb_x = travel * ratio
+    let fill_w = if ratio > 0.0 { thumb_x + SLIDER_THUMB * 0.5 } else { 0.0 }
+    let pct = std.f32.round(ratio * 100.0).to_u64()
+    let track_color = t.muted.with_alpha(0.28)
+    let fill_color = t.accent
+    let thumb_bg = if t.light { t.card } else { t.text }
+    let thumb_border = t.muted.with_alpha(0.45)
+    let root_st = v.style(ui.Style { opacity: if spec.disabled { 0.45 } else { 1.0 } })
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: SLIDER_HEIGHT }, style: root_st }, |mut v| {
+        let action_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        let focus_owner = if spec.disabled {
+            v.col("action", ui.Box { w: .Fill, h: .Fill, style: action_st }, |mut v| {
+                v.describe_click_label(label)
+                v.describe_u64(ui.DISABLED, pct)
+            })
+            ui.NO_KEY
+        } else {
+            let owner = v.scope_id().child("action")
+            let inc_msg = on_change(ui.kit.slider_step_by(value, 1, spec))
+            let dec_msg = on_change(ui.kit.slider_step_by(value, -1, spec))
+            let page_inc = on_change(ui.kit.slider_step_by(value, 10, spec))
+            let page_dec = on_change(ui.kit.slider_step_by(value, -10, spec))
+            let min_msg = on_change(ui.kit.slider_from_ratio(0.0, spec))
+            let max_msg = on_change(ui.kit.slider_from_ratio(1.0, spec))
+            v.button_box("action", "", .Fill, .Fill, action_st, inc_msg.clone())
+            v.describe_click_label(label)
+            v.describe_u64(0u8, pct)
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                if ev.kind is .Cancel { return .None }
+                let span = ev.rect.w - SLIDER_THUMB
+                let r = if span > 0.0 { (ev.x - ev.rect.x - SLIDER_THUMB * 0.5) / span } else { 0.0 }
+                let next = ui.kit.slider_from_ratio(r, spec)
+                if next == value { .None } else { .Some(on_change(next)) }
+            })
+            v.on_key(.Left, ui.Mods {}, dec_msg.clone())
+            v.on_key(.Down, ui.Mods {}, move dec_msg)
+            v.on_key(.Right, ui.Mods {}, inc_msg.clone())
+            v.on_key(.Up, ui.Mods {}, move inc_msg)
+            v.on_key(.PageDown, ui.Mods {}, move page_dec)
+            v.on_key(.PageUp, ui.Mods {}, move page_inc)
+            v.on_key(.Home, ui.Mods {}, move min_msg)
+            v.on_key(.End, ui.Mods {}, move max_msg)
+            owner
+        }
+        v.stack("visual", ui.Box.fill(), |mut v| {
+            v.decorative()
+            v.row("track_row", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
+                let track_st = v.style(ui.Style { corners: .Capsule, bg: .Some(track_color), clip_children: true })
+                v.row("track", ui.Box { w: .Fill, h: .Fixed { pt: SLIDER_TRACK }, style: track_st }, |mut v| {
+                    let fill_st = v.style(ui.Style {
+                        corners: .Capsule
+                        bg: .Some(fill_color)
+                        opacity: if ratio > 0.0 { 1.0 } else { 0.0 }
+                    })
+                    v.col("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st }, |mut _v| {})
+                })
+            })
+            let thumb_row_st = v.style(ui.Style {
+                pad: ui.Insets { left: thumb_x, top: 0.0, right: travel - thumb_x, bottom: 0.0 }
+            })
+            v.row("thumb_row", ui.Box { w: .Fill, h: .Fill, align: .Center, style: thumb_row_st }, |mut v| {
+                let thumb_st = v.style(ui.Style {
+                    corners: .Circle
+                    bg: .Some(thumb_bg)
+                    border_w: 1.0
+                    border: .Some(thumb_border)
+                    shadow_blur: 2.0
+                    shadow_dy: 0.5
+                    shadow_alpha: 0.24
+                    focus_for: focus_owner
+                })
+                v.col("thumb", ui.Box { w: .Fixed { pt: SLIDER_THUMB }, h: .Fixed { pt: SLIDER_THUMB }, style: thumb_st }, |mut _v| {})
+            })
+        })
+    })
+}
+
+
+/// Small selectable chip for background choices and filters.
+pub fn chip<Msg>(mut v: ui.View<Msg>, key: str, label: str, selected: bool, t: AppTheme, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if selected { t.accent_soft } else { t.bg.with_alpha(0.0) })
+        hover_bg: .Some(if selected { t.accent_soft } else { t.hover })
+        pressed_bg: .Some(t.selected)
+        border_w: 1.0
+        border: .Some(if selected { t.accent } else { t.border })
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        v.on_click(move msg)
+        if selected { v.describe(ui.SELECTED, "") }
+        if selected { icon(mut v, "ck", "check", 12.0, t.accent) }
+        v.text("t", clip_label(label, 22), v.style(ui.Style {
+            font: ui.Font.aligned(12.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center),
+            color: .Some(if selected { t.accent } else { t.text }),
+            text_trim: .Cap,
+        }))
+    }
+}
+
+priv fn clip_label(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = max
+    while cut > 0 && (s.byte(cut) & 192u8) == 128u8 { cut -= 1 }
+    let out = s[0..cut].clone()
+    out.push("…")
+    out
+}
+
+
+/// BloodUI `Tabs` bar: a row of triggers with the active one filled in the accent
+/// tint. `labels` are the visible tab names; `pick(i)` sends the tab message.
+pub fn tab_bar<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], choice: u64, t: AppTheme, pick: |u64| -> Msg) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        for i in 0..labels.len() {
+            let active = i == choice
+            let msg = pick(i)
+            let st = v.style(ui.Style {
+                bg: .Some(if active { t.accent_soft } else { t.bg.with_alpha(0.0) })
+                hover_bg: .Some(if active { t.accent_soft } else { t.hover })
+                pressed_bg: .Some(t.selected)
+                radius: 6.0
+                pad: ui.Insets.xy(12.0, 0.0)
+                font: ui.Font.aligned(12.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+                color: .Some(if active { t.accent } else { t.muted })
+                text_trim: .Cap
+            })
+            v.button_box("tab$i", labels[i], .Hug, .Fixed { pt: 30.0 }, st, move msg)
+        }
+    }
+}
+
+
+/// Theme-aware segmented control (Title / Plays / Loved + context key). Uses the
+/// same accent-soft selected recipe as tabs, chips and nav rows.
+pub fn segmented<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], choice: u64, width: f32, t: AppTheme, pick: |u64| -> Msg) {
+    let count = labels.len
+    if count == 0 || !std.f32.is_finite(width) || width <= 4.0 { return }
+    let w = (width - 4.0) / count.to_f32()
+    let shell = v.style(ui.Style {
+        radius: 9.0
+        pad: ui.Insets.xy(2.0, 2.0)
+        bg: .Some(t.panel.with_alpha(0.55))
+        border_w: 1.0
+        border: .Some(t.border)
+    })
+    v.stack(key, ui.Box { style: shell, w: .Fixed { pt: width }, h: .Fixed { pt: 30.0 } }) { mut v =>
+        v.row("rail", ui.Box.fill(), |mut v| {
+            v.decorative()
+            if choice < count {
+                v.spacer("left", .Fixed { pt: choice.to_f32() * w }, .Fill)
+                let choice_st = v.style(ui.Style { radius: 7.0, bg: .Some(t.accent_soft) })
+                v.rect("choice", ui.Box { style: choice_st, w: .Fixed { pt: w }, h: .Fill })
+            }
+        })
+        v.row("items", ui.Box.fill(), |mut v| {
+            for i in 0..count {
+                let selected = i == choice
+                let id = v.scope_id().child(labels[i])
+                let item_st = v.style(ui.Style {
+                    font: ui.Font.aligned(12.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+                    focus_for: id
+                    radius: 7.0
+                    bg: .Some(ui.Color.clear())
+                    color: .Some(if selected { t.accent } else { t.muted })
+                    text_trim: .Cap
+                })
+                v.button_box(labels[i], labels[i], .Fixed { pt: w }, .Fill, item_st, pick(i))
+                v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            }
+        })
+    }
+}
+
+/// BloodUI `Checkbox` row: 16 pt box with a Lucide check when on, label beside it.
+pub fn checkbox<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bool, t: AppTheme, move msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        if checked { v.describe(ui.CHECKED, "") }
+        let box_st = v.style(ui.Style {
+            bg: .Some(if checked { t.accent } else { t.bg.with_alpha(0.0) })
+            border_w: 1.0
+            border: .Some(if checked { t.accent } else { t.border })
+            radius: 4.0
+        })
+        v.col("box", ui.Box { style: box_st, w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center }) { mut v =>
+            if checked { icon(mut v, "ck", "check", 11.0, t.accent_fg) }
+        }
+        v.text("l", label, v.style(ui.Style {
+            font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center),
+            color: .Some(t.text),
+            text_trim: .Cap,
+        }))
+    }
+}
+
+/// BloodUI `Separator`: a 1pt hairline in the border token.
+pub fn separator<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(color) })
+    v.rect(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 1.0 } })
+}

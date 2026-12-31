@@ -1,0 +1,13 @@
+# Blood local store and build scratch
+.blood/
+.blood-db/
+target/
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+.DS_Store
+# Build artefacts (releases are attached to GitHub Releases)
+/apps/music-player-local/dist/
+/apps/music-player-local/.stt-cache/

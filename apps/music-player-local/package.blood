@@ -1,0 +1,30 @@
+/// music-player-local: purely local macOS music player (Earl Music, local edition).
+/// Opens a folder of mp3/flac/m4a/wav files, reads tags, groups by album/artist,
+/// keeps saved playlists, and auto-transcribes synced lyrics with whisper.cpp.
+/// No network, no locker, no accounts. Shared media/lyrics/cache logic lives in
+/// `apps/music-player-core`.
+Package {
+    name: "music-player-local"
+    version: "0.1.0"
+    src: "src"
+    entry: "music_player_local.main"
+    caps: [.Fs, .Net, .Env, .Stdio, .Clock, .Random, .Scheduler, .Process]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true },
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "music-player-core", source: .Path { path: "../music-player-core" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+    ]
+    ffi: Ffi {
+        symbols: ["blood_audio_*"]
+        macos: Link {
+            c_sources: ["mac/audio_shim.m"]
+            include_dirs: ["mac"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["Foundation", "AVFoundation", "AVFAudio", "CoreMedia"]
+        }
+    }
+}

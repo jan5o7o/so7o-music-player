@@ -1,0 +1,362 @@
+/// ID3 / FLAC metadata parsing for the music player.
+///
+/// Reads only what is in the bytes it is given: ID3v2.2/2.3/2.4 frames at the
+/// start of an MP3, the 128-byte ID3v1 trailer (`TAG`), and the FLAC Vorbis
+/// comment block (`fLaC`). Every result carries whichever fields were found;
+/// missing ones are empty strings.
+namespace music_player
+
+pub struct Tags {
+    pub title: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    pub genre: str = ""
+    pub year: str = ""
+    pub track: str = ""
+    pub disc: str = ""
+}
+
+pub enum HeadInfo {
+    Tags(Tags)
+    /// Not enough bytes to finish the tag; fetch this many bytes from offset 0.
+    Incomplete { bytes: u64 }
+    /// MP3 with no ID3v2 header: check its ID3v1 trailer instead.
+    Tail
+}
+
+const B_T: u8 = 84u8
+const B_A: u8 = 65u8
+const B_G: u8 = 71u8
+const B_I: u8 = 73u8
+const B_D: u8 = 68u8
+const B_3: u8 = 51u8
+const B_f: u8 = 102u8
+const B_L: u8 = 76u8
+const B_a: u8 = 97u8
+const B_C: u8 = 67u8
+const B_2: u8 = 50u8
+const B_1: u8 = 49u8
+const B_P: u8 = 80u8
+const B_O: u8 = 79u8
+const B_N: u8 = 78u8
+const B_R: u8 = 82u8
+const B_E: u8 = 69u8
+const B_Y: u8 = 89u8
+const B_B: u8 = 66u8
+const B_OPEN: u8 = 40u8
+const B_CLOSE: u8 = 41u8
+const B_EQ: u8 = 61u8
+const B_K: u8 = 75u8
+const B_S: u8 = 83u8
+
+pub const GENRE_NAMES: [str; 148] = [
+    "Blues", "Classic Rock", "Country", "Dance", "Disco", "Funk", "Grunge", "Hip-Hop",
+    "Jazz", "Metal", "New Age", "Oldies", "Other", "Pop", "R&B", "Rap",
+    "Reggae", "Rock", "Techno", "Industrial", "Alternative", "Ska", "Death Metal", "Pranks",
+    "Soundtrack", "Euro-Techno", "Ambient", "Trip-Hop", "Vocal", "Jazz+Funk", "Fusion", "Trance",
+    "Classical", "Instrumental", "Acid", "House", "Game", "Sound Clip", "Gospel", "Noise",
+    "AlternRock", "Bass", "Soul", "Punk", "Space", "Meditative", "Instrumental Pop", "Instrumental Rock",
+    "Ethnic", "Gothic", "Darkwave", "Techno-Industrial", "Electronic", "Pop-Folk", "Eurodance", "Dream",
+    "Southern Rock", "Comedy", "Cult", "Gangsta", "Top 40", "Christian Rap", "Pop/Funk", "Jungle",
+    "Native American", "Cabaret", "New Wave", "Psychadelic", "Rave", "Showtunes", "Trailer", "Lo-Fi",
+    "Tribal", "Acid Punk", "Acid Jazz", "Polka", "Retro", "Musical", "Rock & Roll", "Hard Rock",
+    "Folk", "Folk-Rock", "National Folk", "Swing", "Fast Fusion", "Bebob", "Latin", "Revival",
+    "Celtic", "Bluegrass", "Avantgarde", "Gothic Rock", "Progressive Rock", "Psychedelic Rock", "Symphonic Rock", "Slow Rock",
+    "Big Band", "Chorus", "Easy Listening", "Acoustic", "Humour", "Speech", "Chanson", "Opera",
+    "Chamber Music", "Sonata", "Symphony", "Booty Bass", "Primus", "Porn Groove", "Satire", "Slow Jam",
+    "Club", "Tango", "Samba", "Folklore", "Ballad", "Power Ballad", "Rhythmic Soul", "Freestyle",
+    "Duet", "Punk Rock", "Drum Solo", "A capella", "Euro-House", "Dance Hall", "Goa", "Drum & Bass",
+    "Club-House", "Hardcore", "Terror", "Indie", "BritPop", "Afropunk", "Polsk Punk", "Beat",
+    "Christian Gangsta Rap", "Heavy Metal", "Black Metal", "Crossover", "Contemporary Christian", "Christian Rock", "Merengue", "Salsa",
+    "Thrash Metal", "Anime", "JPop", "Synthpop",
+]
+
+priv fn synchsafe(b: [u8], at: u64) -> u64 {
+    let a = b[at].to_u64()
+    let c = b[at + 1].to_u64()
+    let d = b[at + 2].to_u64()
+    let e = b[at + 3].to_u64()
+    ((a & 0x7f) << 21) | ((c & 0x7f) << 14) | ((d & 0x7f) << 7) | (e & 0x7f)
+}
+
+priv fn bytes_at(b: [u8], at: u64, n: u64) -> bool {
+    at + n <= b.len()
+}
+
+priv fn tag4(b: [u8], at: u64) -> [u8; 4] {
+    [b[at], b[at + 1], b[at + 2], b[at + 3]]
+}
+
+priv fn trim_nuls(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == 0u8 || s.byte(end - 1) == 0x20u8) {
+        end -= 1
+    }
+    if end == 0 { return "" }
+    s[0..end].clone()
+}
+
+priv fn latin1(data: [u8]) -> str {
+    let out: str = ""
+    std.text.push_windows_1252(mut out, data)
+    trim_nuls(out)
+}
+
+priv fn utf8(data: [u8]) -> str {
+    trim_nuls(std.text.from_utf8_lossy(data))
+}
+
+priv fn utf16(data: [u8], big_endian: bool) -> str {
+    let units = Vec.with_capacity<u16>(data.len() / 2)
+    let at: u64 = 0
+    while at + 2 <= data.len() {
+        if big_endian {
+            units.push(std.bytes.load_u16_be(data, at))
+        } else {
+            units.push(std.bytes.load_u16_le(data, at))
+        }
+        at += 2
+    }
+    trim_nuls(std.utf16.utf16_to_utf8_lossy(units.view_of()))
+}
+
+/// Decodes an ID3v2 text frame body (encoding byte + payload).
+priv fn text_payload(data: [u8]) -> str {
+    if data.len() < 2 { return "" }
+    let enc = data[0]
+    let body = data[1..]
+    if enc == 0 {
+        latin1(body)
+    } else if enc == 1 {
+        if body.len() >= 2 && body[0] == 0xfe && body[1] == 0xff {
+            utf16(body[2..], true)
+        } else if body.len() >= 2 && body[0] == 0xff && body[1] == 0xfe {
+            utf16(body[2..], false)
+        } else {
+            utf16(body, false)
+        }
+    } else if enc == 2 {
+        utf16(body, true)
+    } else if enc == 3 {
+        utf8(body)
+    } else {
+        latin1(body)
+    }
+}
+
+/// Turns a TCON payload such as `(13)` or `(8)` into an ID3v1 genre name.
+pub fn normalize_genre(raw: str) -> str {
+    let g = raw.trim()
+    if g.len() == 0 { return "" }
+    let lower = std.text.ascii_lower_str(g)
+    if lower == "unknown" || lower == "" { return "" }
+    if lower == "pop" { return "Pop" }
+    if lower == "rock" { return "Rock" }
+    if g.byte(0) == B_OPEN {
+        let close = std.bytes.find_byte(std.bytes.of_str(g), 1u64, g.len(), B_CLOSE)
+        if close >= 1 && close < g.len() {
+            let inner = g[1..close]
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(inner)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            match parsed {
+                .Some(i) => {
+                    if i < GENRE_NAMES.len() { return GENRE_NAMES[i] }
+                }
+                .None => {}
+            }
+        }
+    }
+    g.clone()
+}
+
+pub fn is_known_genre(raw: str) -> bool {
+    return normalize_genre(raw).len() > 0
+}
+
+priv fn tag_number(v: str) -> str {
+    let t = v.trim()
+    if t.len() == 0 { return "" }
+    let slash: u64 = t.len()
+    for i in 0..t.len() {
+        if t.byte(i) == 47u8 && slash == t.len() { slash = i }
+    }
+    if slash < t.len() { t[0..slash].trim().clone() } else { t.clone() }
+}
+
+priv fn set_if_empty(mut t: Tags, which: u8, move v: str) {
+    if v.len() == 0 { return }
+    match which {
+        0 => if t.title.len() == 0 { t.title = v }
+        1 => if t.artist.len() == 0 { t.artist = v }
+        2 => if t.album.len() == 0 { t.album = v }
+        3 => if t.genre.len() == 0 { t.genre = normalize_genre(v) }
+        4 => if t.year.len() == 0 {
+            if v.len() >= 4 { t.year = v[0..4].clone() } else { t.year = v }
+        }
+        5 => if t.track.len() == 0 { t.track = tag_number(v) }
+        6 => if t.disc.len() == 0 { t.disc = tag_number(v) }
+        _ => {}
+    }
+}
+
+priv fn id3v2_frame_kind(id: [u8; 4]) -> u8 {
+    if (id[0] == B_T && id[1] == B_I && id[2] == B_T && id[3] == B_2)
+        || (id[0] == B_T && id[1] == B_T && id[2] == B_2 && id[3] == 0u8) {
+        return 0
+    }
+    if (id[0] == B_T && id[1] == B_P && id[2] == B_E && id[3] == B_1)
+        || (id[0] == B_T && id[1] == B_P && id[2] == B_1 && id[3] == 0u8) {
+        return 1
+    }
+    if (id[0] == B_T && id[1] == B_A && id[2] == B_L && id[3] == B_B)
+        || (id[0] == B_T && id[1] == B_A && id[2] == B_L && id[3] == 0u8) {
+        return 2
+    }
+    if (id[0] == B_T && id[1] == B_C && id[2] == B_O && id[3] == B_N)
+        || (id[0] == B_T && id[1] == B_C && id[2] == B_O && id[3] == 0u8) {
+        return 3
+    }
+    if (id[0] == B_T && id[1] == B_Y && id[2] == B_E && id[3] == B_R)
+        || (id[0] == B_T && id[1] == B_Y && id[2] == B_E && id[3] == 0u8)
+        || (id[0] == B_T && id[1] == B_D && id[2] == B_R && id[3] == B_C)
+        || (id[0] == B_T && id[1] == B_D && id[2] == B_R && id[3] == 0u8) {
+        return 4
+    }
+    255
+}
+
+priv fn parse_id3v2(b: [u8]) -> HeadInfo {
+    if !bytes_at(b, 0, 10) { return HeadInfo.Incomplete { bytes: 10 } }
+    if b[0] != B_I || b[1] != B_D || b[2] != B_3 { return HeadInfo.Tail }
+    let ver = b[3]
+    let flags = b[5]
+    let total = synchsafe(b, 6) + 10
+    if total > b.len() { return HeadInfo.Incomplete { bytes: total } }
+    let t = Tags {}
+    let at = 10
+    if (flags & 0x40) != 0 {
+        if bytes_at(b, 10, 4) {
+            let ext = if ver >= 4 { synchsafe(b, 10) } else { std.bytes.load_u32_be(b, 10).to_u64() }
+            at += 4 + ext
+        }
+    }
+    let end = total
+    while at + 6 <= end && at + 6 <= b.len() {
+        // A run of NULs after the last frame is padding.
+        if b[at] == 0u8 { break }
+        let id: [u8; 4] = if ver == 2 {
+            [b[at], b[at + 1], b[at + 2], 0u8]
+        } else {
+            tag4(b, at)
+        }
+        let hdr: u64 = if ver == 2 { 6 } else { 10 }
+        if at + hdr > end { break }
+        let size: u64 = if ver == 2 {
+            (b[at + 3].to_u64() << 16) | (b[at + 4].to_u64() << 8) | b[at + 5].to_u64()
+        } else if ver >= 4 {
+            synchsafe(b, at + 4)
+        } else {
+            std.bytes.load_u32_be(b, at + 4).to_u64()
+        }
+        if size == 0 || at + hdr + size > end || at + hdr + size > b.len() { break }
+        let data = b[at + hdr..at + hdr + size]
+        let kind = id3v2_frame_kind(id)
+        if kind != 255 {
+            let v = text_payload(data)
+            set_if_empty(mut t, kind, v)
+        }
+        at += hdr + size
+    }
+    HeadInfo.Tags(move t)
+}
+
+/// Parses the 128-byte ID3v1 trailer (`TAG` + title/artist/album/year/genre).
+pub fn parse_v1(tail: [u8]) -> Tags {
+    let t = Tags {}
+    if tail.len() < 128 || tail[0] != B_T || tail[1] != B_A || tail[2] != B_G {
+        return move t
+    }
+    let title = latin1(tail[3..33])
+    let artist = latin1(tail[33..63])
+    let album = latin1(tail[63..93])
+    let year = latin1(tail[93..97])
+    let gcode = tail[127].to_u64()
+    if title.len() > 0 { t.title = move title }
+    if artist.len() > 0 { t.artist = move artist }
+    if album.len() > 0 { t.album = move album }
+    if year.len() > 0 { t.year = move year }
+    if gcode < GENRE_NAMES.len() {
+        let g = GENRE_NAMES[gcode]
+        if gcode != 255u64 { t.genre = g.clone() }
+    }
+    move t
+}
+
+priv fn vorbis_comment(data: [u8]) -> Tags {
+    let t = Tags {}
+    if data.len() < 8 { return move t }
+    let vendor_len = std.bytes.load_u32_le(data, 0).to_u64()
+    let at = 4 + vendor_len
+    if at + 4 > data.len() { return move t }
+    let count = std.bytes.load_u32_le(data, at).to_u64()
+    let pos = at + 4
+    let i: u64 = 0
+    let off = pos
+    while i < count && off + 4 <= data.len() {
+        let len = std.bytes.load_u32_le(data, off).to_u64()
+        off += 4
+        if off + len > data.len() { break }
+        let kv = data[off..off + len]
+        off += len
+        let eq = std.bytes.find_byte(kv, 0u64, kv.len(), B_EQ)
+        if eq < kv.len() {
+            let key = std.text.from_utf8_lossy(kv[0..eq])
+            let val = std.text.from_utf8_lossy(kv[eq + 1..])
+            let up = std.text.ascii_lower_str(key)
+            if up == "title" {
+                set_if_empty(mut t, 0, val)
+            } else if up == "artist" || up == "albumartist" {
+                set_if_empty(mut t, 1, val)
+            } else if up == "album" {
+                set_if_empty(mut t, 2, val)
+            } else if up == "genre" {
+                set_if_empty(mut t, 3, val)
+            } else if up == "date" || up == "year" {
+                set_if_empty(mut t, 4, val)
+            } else if up == "tracknumber" {
+                set_if_empty(mut t, 5, val)
+            } else if up == "discnumber" {
+                set_if_empty(mut t, 6, val)
+            }
+        }
+        i += 1
+    }
+    move t
+}
+
+priv fn parse_flac(b: [u8]) -> HeadInfo {
+    if !bytes_at(b, 0, 8) { return HeadInfo.Incomplete { bytes: 8 } }
+    if b[0] != B_f || b[1] != B_L || b[2] != B_a || b[3] != B_C {
+        return HeadInfo.Tags(Tags {})
+    }
+    let at: u64 = 4
+    while at + 4 <= b.len() {
+        let hdr = b[at]
+        let last = (hdr & 0x80) != 0
+        let typ = hdr & 0x7f
+        let size = (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+        if at + 4 + size > b.len() {
+            return HeadInfo.Incomplete { bytes: 65_536 }
+        }
+        if typ == 4 {
+            return HeadInfo.Tags(vorbis_comment(b[at + 4..at + 4 + size]))
+        }
+        at += 4 + size
+        if last { return HeadInfo.Tags(Tags {}) }
+    }
+    HeadInfo.Incomplete { bytes: 65_536 }
+}
+
+pub fn parse_head(b: [u8], is_flac: bool) -> HeadInfo {
+    if is_flac { parse_flac(b) } else { parse_id3v2(b) }
+}
+

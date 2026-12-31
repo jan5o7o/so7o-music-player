@@ -1,0 +1,3854 @@
+/// music-player-local: native macOS GUI for a purely local music library.
+///
+/// Opens one folder of mp3/flac/m4a/wav files, reads tags, groups them by album/artist,
+/// keeps saved playlists and plays through the AVFoundation `Audio` shim. Synced lyrics
+/// come from a sidecar `.lrc`, the SQLite cache, or an automatic local whisper.cpp
+/// transcription started the first time a track plays without cached lyrics.
+namespace music_player_local
+
+
+extern service Audio {
+    fn create() -> i64 = "blood_audio_player_create"
+    fn destroy(h: i64) = "blood_audio_player_destroy"
+    fn set_url(h: i64, url: [u8], auth: [u8]) = "blood_audio_set_url"
+    fn set_path(h: i64, path: [u8]) = "blood_audio_set_path"
+    fn play(h: i64) = "blood_audio_play"
+    fn pause(h: i64) = "blood_audio_pause"
+    fn toggle(h: i64) = "blood_audio_toggle"
+    fn duration(h: i64) -> f64 = "blood_audio_duration_secs"
+    fn position(h: i64) -> f64 = "blood_audio_position_secs"
+    fn seek(h: i64, secs: f64) = "blood_audio_seek_secs"
+    fn volume(h: i64, vol: f64) = "blood_audio_set_volume"
+    fn is_playing(h: i64) -> i32 = "blood_audio_is_playing"
+    fn did_finish(h: i64) -> i32 = "blood_audio_did_finish"
+}
+
+@derive(Eq, Show)
+enum Msg {
+    Search(str)
+    OpenFolder
+    RescanFolder
+    Play(u64)
+    PlayAll
+    Toggle
+    Next
+    Prev
+    Seek(f32)
+    Volume(f32)
+    Tick
+    TranscribeTick
+    OpenThemes
+    CloseThemes
+    OpenSettings
+    OpenAbout
+    ClosePanel
+    Escape
+    OpenUrl(str)
+    ListWheel(f32)
+    ListHome
+    ListEnd
+    ToggleLoved
+    ToggleLovedAt(u64)
+    ToggleSidebar
+    Tip(str, f32, f32)
+    TipShow(str)
+    OpenArtist(str)
+    OpenAlbum(str)
+    ApplyTheme(u64)
+    SetBgOpacity(f32)
+    ToggleAdaptBg
+    SelectThemeBg(u64)
+    SelectUserBg(u64)
+    UploadBackground
+    PullQuery(str)
+    PullTheme
+    PullTick
+    AddToToggle
+    SetThemeTab(u64)
+    SetThemesSubtab(u64)
+    SelectNoBg
+    SelectBuiltinBg(u64)
+    DeleteUserBg(u64)
+    EditLyricsStart
+    EditLyricLine(u64, str)
+    EditLyricAdd
+    EditLyricsCancel
+    EditLyricsSave
+    Nav(u64)
+    OpenGroup(str)
+    Back
+    SortBy(u64)
+    ToggleAsc
+    ToggleShuffle
+    PickPlaylist(u64)
+    NewPlaylistOpen
+    NewPlaylistCancel
+    NewPlaylistName(str)
+    CreatePlaylist
+    DeletePlaylist
+    AddToOpen(u64)
+    AddToPick(u64)
+    AddToClose
+    RemoveFromPlaylist(u64)
+    RetryLyrics
+}
+
+struct ViewPos {
+    playlist_open: bool
+    playlist_sel: u64
+    nav: u64
+    drill_kind: u64
+    drill_key: str
+    query: str
+}
+
+struct NameCount {
+    name: str
+    count: u64
+}
+
+struct BuiltinBgSet {
+    slug: str
+    stems: Vec<str>
+    sel: u64
+}
+
+struct PlayerState {
+    tracks: Vec<music_player.Track> = []
+    visible: Vec<u64> = []
+    groups: Vec<music_player.Group> = []
+    query: str = ""
+    nav: u64 = 0 // 0 Songs, 1 Albums, 2 Artists
+    drill_kind: u64 = 0 // 0 none, 1 album, 2 artist
+    drill_key: str = ""
+    playlist_open: bool = false
+    playlist_sel: u64 = 0
+    playlists: Vec<Playlist> = []
+    new_pl_open: bool = false
+    new_pl_name: str = ""
+    add_track: Option<u64> = .None
+    sort_kind: u64 = 0
+    asc: bool = true
+    shuffle: bool = false
+    folder: str = ""
+    status: str = ""
+    // playback
+    current: Option<u64> = .None
+    playing: bool = false
+    pos: f64 = 0.0
+    dur: f64 = 0.0
+    volume: f32 = 0.7
+    h: i64 = 0
+    // lyrics
+    lyrics: Vec<music_player.LyricLine> = []
+    lyrics_source: str = ""
+    lyrics_status: str = ""
+    lyrics_ready: Vec<str> = []
+    lyrics_for: str = ""
+    stt_dir: str = ""
+    stt_key: str = ""
+    stt_polls: u64 = 0
+    // appearance
+    theme: u64 = 0
+    themes_open: bool = false
+    settings_open: bool = false
+    about_open: bool = false
+    stats_folders: Vec<FolderStat> = []
+    stats_lib_bytes: u64 = 0
+    stats_lyrics_bytes: u64 = 0
+    stats_data_bytes: u64 = 0
+    stats_lyric_count: u64 = 0
+    stats_lib_path: str = ""
+    stats_lyrics_path: str = ""
+    stats_data_path: str = ""
+    builtin_bgs: Vec<BuiltinBgSet> = []
+    recent_heads: Vec<str> = []
+    list_top: u64 = 0
+    session_ms: u64 = 0
+    stats_plays: Vec<PlayStat> = []
+    stats_total_plays: u64 = 0
+    stats_total_ms: u64 = 0
+    stats_top_artists: Vec<NameCount> = []
+    bg_aspect: f32 = 1.7778
+    recent_sort: u64 = 3u64
+    album_sort: u64 = 4u64
+    recent_asc: bool = false
+    tip: str = ""
+    tip_x: f32 = 0.0
+    tip_y: f32 = 0.0
+    tip_want: str = ""
+    history: Vec<ViewPos> = []
+    sidebar_open: bool = false
+    bg_image: ui.ImageId = ui.ImageId.none()
+    bg_key: str = ""
+    bg_dirty: bool = false
+    bg_on: bool = false
+    bg_opacity: f32 = 0.30
+    adapt_bg: bool = false
+    user_bgs: Vec<str> = []
+    use_user_bg: str = ""
+    use_builtin_bg: str = ""
+    no_bg: bool = false
+    pulled: Vec<PulledTheme> = []
+    pull_query: str = ""
+    pull_dir: str = ""
+    pull_status: str = ""
+    pull_polls: u64 = 0
+    theme_tab: u64 = 0
+    themes_subtab: u64 = 0
+    add_open: bool = false
+    // lyrics editor
+    editing_lyrics: bool = false
+    edit_lines: Vec<str> = []
+    edit_key: str = ""
+}
+
+/// How many track rows are rendered in one slice of the custom scrolling list, how
+/// many fit at once (for clamping the wheel), and the wheel step in rows.
+priv const TRACK_ROWS_RENDER: u64 = 16u64
+priv const TRACK_WINDOW_ROWS: u64 = 13u64
+priv const TRACK_WHEEL_STEP: u64 = 4u64
+
+/// Uppercased first character of `s` for the album-art placeholder initial.
+priv fn upper_first(s: str) -> str {
+    let t = s.trim()
+    if t.len() == 0 { return "#" }
+    let b0 = t.byte(0)
+    let n: u64 = if b0 < 128u8 { 1u64 } else if (b0 & 224u8) == 192u8 { 2u64 } else if (b0 & 240u8) == 224u8 { 3u64 } else { 4u64 }
+    let end = std.num.min(n, t.len())
+    std.text.upper(t[0..end].clone())
+}
+
+/// Date group label for a track's `added_at` unix timestamp (UTC date).
+priv fn recent_date_label(added_at: i64) -> str needs { std.sys.Clock } {
+    if added_at <= 0 { return "Unknown date" }
+    let ts = std.time.Timestamp { ns: added_at * 1_000_000_000i64 }
+    let local_dt: Option<std.time.DateTime> = try { Option.Some(std.time.local(ts)?) } catch { std.sys.IoError { .. } => Option.None }
+    match local_dt {
+        .Some(dt) => {
+            let mon = std.time.month_short(dt.date.month)
+            "$mon ${dt.date.day.to_u64()}, ${dt.date.year}"
+        }
+        .None => {
+            let d = std.time.civil_from_days(added_at / 86400i64)
+            let mon = std.time.month_short(d.month)
+            "$mon ${d.day.to_u64()}, ${d.year}"
+        }
+    }
+}
+
+/// Indices ordered most recently added first, title as tie-break.
+priv fn recent_indices(tracks: [music_player.Track], idx: [u64]) -> Vec<u64> {
+    let keyed = Vec.with_capacity<(i64, str, u64)>(idx.len())
+    for i in idx {
+        keyed.push((tracks[i].added_at, std.text.lower(tracks[i].title), i))
+    }
+    keyed.sort_by(|a: (i64, str, u64), b: (i64, str, u64)| -> std.Ordering {
+        b.0.cmp(a.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2))
+    })
+    let out = Vec.with_capacity<u64>(keyed.len())
+    for k in keyed { out.push(k.2) }
+    out
+}
+
+/// Human-readable duration from milliseconds ("2h 14m", "5m", "42s").
+priv fn fmt_duration(ms: u64) -> str {
+    let total_s = ms / 1000u64
+    let h = total_s / 3600u64
+    let m = (total_s % 3600u64) / 60u64
+    let s = total_s % 60u64
+    if h > 0u64 { return "${h}h ${m}m" }
+    if m > 0u64 { return "${m}m" }
+    "${s}s".clone()
+}
+
+
+/// Number of tracked plays for the track at `path`.
+priv fn plays_of(s: PlayerState, path: str) -> u64 {
+    if path.len() == 0 { return 0u64 }
+    for p in s.stats_plays {
+        if p.path == path { return p.plays }
+    }
+    0u64
+}
+
+/// Default sort direction for a sort kind: title/album ascending, plays/loved/recent descending.
+priv fn default_asc_for(kind: u64) -> bool {
+    kind == 0u64 || kind == 4u64
+}
+
+/// Sort kind active for the current view (Title/Plays/Loved for lists; Recent and Album
+/// views keep their own extra modes).
+priv fn current_sort_kind(s: PlayerState) -> u64 {
+    if s.playlist_open { return s.sort_kind }
+    if s.nav == 3 { return s.recent_sort }
+    if s.nav == 1 && s.drill_kind != 0 { return s.album_sort }
+    s.sort_kind
+}
+
+priv fn current_asc(s: PlayerState) -> bool {
+    if !s.playlist_open && s.nav == 3 { return s.recent_asc }
+    s.asc
+}
+
+/// Sorts track indices for the app's sort modes: 0 title, 1 plays, 2 loved, 3 added,
+/// 4 album release order (disc/track).
+priv fn sort_visible(s: PlayerState, idx: Vec<u64>, kind: u64, asc: bool) -> Vec<u64> {
+    if kind == 4u64 {
+        return music_player.sort_album_order(s.tracks.view_of(), idx.view_of())
+    }
+    if kind == 3u64 {
+        let keyed = Vec.with_capacity<(i64, str, u64)>(idx.len())
+        for i in idx {
+            let t = s.tracks[i]
+            keyed.push((t.added_at, std.text.lower(t.title), i))
+        }
+        keyed.sort_by(|a: (i64, str, u64), b: (i64, str, u64)| -> std.Ordering {
+            let primary = if asc { a.0.cmp(b.0) } else { b.0.cmp(a.0) }
+            primary.then(a.1.cmp(b.1)).then(a.2.cmp(b.2))
+        })
+        let out = Vec.with_capacity<u64>(keyed.len())
+        for k in keyed { out.push(k.2) }
+        return out
+    }
+    let keyed = Vec.with_capacity<(u64, str, u64)>(idx.len())
+    for i in idx {
+        let t = s.tracks[i]
+        let path = local_path(t)
+        let key: u64 = if kind == 1u64 { plays_of(s, path) }
+            else if kind == 2u64 { if is_loved(s, path) { 1u64 } else { 0u64 } }
+            else { 0u64 }
+        keyed.push((key, std.text.lower(t.title), i))
+    }
+    keyed.sort_by(|a: (u64, str, u64), b: (u64, str, u64)| -> std.Ordering {
+        if kind == 0u64 {
+            let c = a.1.cmp(b.1).then(a.2.cmp(b.2))
+            if asc { c } else { c.reverse() }
+        } else {
+            let primary = if asc { a.0.cmp(b.0) } else { b.0.cmp(a.0) }
+            primary.then(a.1.cmp(b.1)).then(a.2.cmp(b.2))
+        }
+    })
+    let out = Vec.with_capacity<u64>(keyed.len())
+    for k in keyed { out.push(k.2) }
+    out
+}
+
+/// Saves the current list context so Back returns to whatever list was shown before.
+priv fn push_view(mut s: PlayerState) {
+    s.history.push(ViewPos {
+        playlist_open: s.playlist_open,
+        playlist_sel: s.playlist_sel,
+        nav: s.nav,
+        drill_kind: s.drill_kind,
+        drill_key: s.drill_key.clone(),
+        query: s.query.clone(),
+    })
+}
+
+priv fn can_go_back(s: PlayerState) -> bool {
+    s.history.len() > 0 || s.playlist_open || (!s.playlist_open && s.drill_kind != 0)
+}
+
+/// Attaches a hover tooltip to the node just closed in the current scope.
+priv fn tip_on(mut v: ui.View<Msg>, tip: str) {
+    if tip.len() == 0 { return }
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+        match ev.kind {
+            .Move => .Send(.Tip(tip.clone(), ev.rect.x + ev.x, ev.rect.y + ev.y)),
+            .Leave => .Send(.Tip("", 0.0, 0.0)),
+            _ => .Pass
+        }
+    })
+}
+
+/// Clamps the track list's custom scroll offset after the view's length changes.
+priv fn clamp_list_top(mut s: PlayerState) {
+    let max_top = if s.visible.len() > TRACK_WINDOW_ROWS { s.visible.len() - TRACK_WINDOW_ROWS } else { 0u64 }
+    if s.list_top > max_top { s.list_top = max_top }
+}
+
+/// Scrolls the flat track list so the currently playing row is visible near the top.
+priv fn reveal_current(mut s: PlayerState) {
+    match s.current {
+        .Some(c) => {
+            for pos in 0..s.visible.len() {
+                if s.visible[pos] == c {
+                    if pos < s.list_top || pos >= s.list_top + TRACK_WINDOW_ROWS {
+                        s.list_top = if pos > 2u64 { pos - 2u64 } else { 0u64 }
+                    }
+                    break
+                }
+            }
+        }
+        .None => {}
+    }
+    clamp_list_top(mut s)
+}
+
+/// True when the track at `path` is in the default "Loved" playlist.
+priv fn is_loved(s: PlayerState, path: str) -> bool {
+    if path.len() == 0 { return false }
+    for pl in s.playlists {
+        if pl.name == "Loved" && playlist_has(pl, path) { return true }
+    }
+    false
+}
+
+/// Finds (or creates and saves) the default "Loved" playlist; returns its index.
+priv fn ensure_loved_playlist(mut s: PlayerState) -> u64 needs { std.sys.Env, std.sys.Fs } {
+    for i in 0..s.playlists.len() {
+        if s.playlists[i].name == "Loved" { return i }
+    }
+    let paths: Vec<str> = []
+    s.playlists.push(Playlist { name: "Loved", paths: move paths })
+    save_playlists(s.playlists.view_of())
+    s.playlists.len() - 1u64
+}
+
+/// Toggles track `idx` in the default Loved playlist.
+priv fn toggle_loved_at(mut s: PlayerState, cur: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if cur >= s.tracks.len() { return }
+    let path = local_path(s.tracks[cur])
+    let title = s.tracks[cur].title.clone()
+    if path.len() == 0 { return }
+    let pi = ensure_loved_playlist(mut s)
+    if playlist_has(s.playlists[pi], path) {
+        let kept: Vec<str> = []
+        for p in s.playlists[pi].paths { if p != path { kept.push(p.clone()) } }
+        s.playlists[pi].paths = move kept
+        s.status = "Removed \"$title\" from Loved."
+    } else {
+        s.playlists[pi].paths.push(path.clone())
+        s.status = "Added \"$title\" to Loved."
+    }
+    save_playlists(s.playlists.view_of())
+    if s.playlist_open && s.playlist_sel == pi { refresh(mut s) }
+}
+
+/// Writes accumulated listened milliseconds for the current track to the stats DB.
+priv fn flush_listen(mut s: PlayerState) needs { std.sys.Env, std.sys.Fs } {
+    if s.session_ms == 0u64 { return }
+    let ms = s.session_ms
+    s.session_ms = 0u64
+    match s.current {
+        .Some(c) => {
+            if c < s.tracks.len() {
+                let path = local_path(s.tracks[c])
+                if path.len() > 0 { add_listened(path, ms) }
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Records the start of a playback session for track `idx`.
+priv fn record_play_start(mut s: PlayerState, idx: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if idx >= s.tracks.len() { return }
+    let tr = s.tracks[idx]
+    let path = local_path(tr)
+    if path.len() == 0 { return }
+    let now_secs = std.time.wall_ns() / 1_000_000_000i64
+    record_play(path, now_secs, tr.title, tr.artist, tr.album)
+}
+
+/// Five built-in backgrounds available on every theme (`assets/backgrounds/`).
+priv const DEFAULT_BGS: [str; 5] = ["ember", "oxblood", "midnight", "moss", "dusk"]
+priv const DEFAULT_BG_LABELS: [str; 5] = ["Ember", "Oxblood", "Midnight", "Moss", "Dusk"]
+
+/// Locates `assets/backgrounds/<stem>.jpg` from `SO7O_MUSIC_BACKGROUNDS_DIR` (legacy
+/// `EARL_BACKGROUNDS_DIR` accepted), the repo
+/// layout, the working directory or the app bundle's Resources.
+priv fn find_default_bg(stem: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if stem.len() == 0 { return "" }
+    let env_dir = match std.sys.Env.var("SO7O_MUSIC_BACKGROUNDS_DIR") { .Some(v) => v, .None => std.sys.Env.var("EARL_BACKGROUNDS_DIR") ?? "" }
+    let candidates: Vec<str> = []
+    if env_dir.len() > 0 { candidates.push("$env_dir/$stem.jpg") }
+    candidates.push("apps/music-player-local/assets/backgrounds/$stem.jpg")
+    candidates.push("assets/backgrounds/$stem.jpg")
+    let argv0 = match std.os.argv0_bytes() {
+        .Some(b) => b.into_str_lossy()
+        .None => ""
+    }
+    let slash: u64 = 0
+    let has_slash = false
+    for i in 0..argv0.len() {
+        if argv0.byte(i) == 47u8 { slash = i; has_slash = true }
+    }
+    if has_slash {
+        let dir = argv0[0..slash].clone()
+        candidates.push("$dir/apps/music-player-local/assets/backgrounds/$stem.jpg")
+        candidates.push("$dir/assets/backgrounds/$stem.jpg")
+        candidates.push("$dir/../Resources/backgrounds/$stem.jpg")
+    }
+    candidates.push("backgrounds/$stem.jpg")
+    for p in candidates {
+        if std.sys.Fs.exists(p) ?? false { return p.clone() }
+    }
+    ""
+}
+
+/// True when no explicit default/user background overrides the theme wallpaper.
+priv fn using_theme_bg(s: PlayerState) -> bool {
+    !s.no_bg && s.use_builtin_bg.len() == 0 && s.use_user_bg.len() == 0
+}
+
+/// `[mm:ss.xx]` timestamp for the lyrics editor's rebuilt LRC.
+priv fn lrc_stamp(ms: u64) -> str {
+    let total_s = ms / 1000
+    let m = total_s / 60
+    let sec = total_s % 60
+    let cs = (ms % 1000) / 10
+    let out = "["
+    if m < 10 { out.push("0") }
+    std.text.push_u64(mut out, m)
+    out.push(":")
+    if sec < 10 { out.push("0") }
+    std.text.push_u64(mut out, sec)
+    out.push(".")
+    if cs < 10 { out.push("0") }
+    std.text.push_u64(mut out, cs)
+    out.push("]")
+    out
+}
+
+
+/// Rebuilds plain LRC text from the lyrics editor's line texts, keeping each
+/// original line's start time and giving added lines 4 s steps after the last.
+priv fn build_edited_lrc(edit_lines: [str], lines: [music_player.LyricLine]) -> str {
+    let out = ""
+    for i in 0..edit_lines.len() {
+        let start_ms: u64 = if i < lines.len() { lines[i].start_ms }
+            else if lines.len() > 0 { lines[lines.len() - 1].start_ms + 4000u64 * (i - lines.len() + 1) }
+            else { 4000u64 * i }
+        let txt = edit_lines[i].trim().clone()
+        if txt.len() == 0 { continue }
+        out.push(lrc_stamp(start_ms))
+        out.push(" ")
+        out.push(txt)
+        out.push("\n")
+    }
+    out
+}
+
+
+/// Path of the bundled whisper-cli inside the app bundle, or "" to fall back to PATH.
+priv fn find_whisper_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    let argv0 = match std.os.argv0_bytes() {
+        .Some(b) => b.into_str_lossy()
+        .None => ""
+    }
+    let slash: u64 = 0
+    let has_slash = false
+    for i in 0..argv0.len() {
+        if argv0.byte(i) == 47u8 { slash = i; has_slash = true }
+    }
+    if has_slash {
+        let dir = argv0[0..slash].clone()
+        let p = "$dir/../Resources/bin/whisper-cli"
+        if std.sys.Fs.exists(p) ?? false { return p }
+    }
+    ""
+}
+
+enum SttPoll { Running, Done(str), Failed(str) }
+
+priv fn local_path(t: music_player.Track) -> str {
+    if t.url.starts_with("local:") { music_player.slice_owned(t.url, 6) } else { "" }
+}
+
+/// Human label for a lyrics source stored in the cache.
+priv fn source_label(src: str) -> str {
+    if src == "stt" { "whisper" } else if src == "lrc" { "LRC file" } else { src.clone() }
+}
+
+
+/// Byte-bounded ellipsis at a UTF-8 boundary, for single-line labels in fixed rows.
+priv fn clip_str(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = max
+    while cut > 0 && (s.byte(cut) & 192u8) == 128u8 { cut -= 1 }
+    let out = s[0..cut].clone()
+    out.push("…")
+    out
+}
+
+/// True when `path` has known lyrics (cached or sidecar) so rows can show a marker.
+priv fn is_ready(s: PlayerState, path: str) -> bool {
+    if path.len() == 0 { return false }
+    for p in s.lyrics_ready { if p == path { return true } }
+    false
+}
+
+priv fn remember_ready(mut s: PlayerState, path: str) {
+    if path.len() == 0 { return }
+    for p in s.lyrics_ready { if p == path { return } }
+    s.lyrics_ready.push(path.clone())
+}
+
+/// Sidecar `.lrc` path for an audio file (`/x/song.mp3` → `/x/song.lrc`).
+priv fn sidecar_lrc_path(audio: str) -> str {
+    let slash: u64 = 0
+    let dot: u64 = 0
+    for i in 0..audio.len() {
+        let c = audio.byte(i)
+        if c == 47u8 { slash = i; dot = 0 }
+        if c == 46u8 && i > slash { dot = i }
+    }
+    if dot == 0 { return "$audio.lrc" }
+    let out = audio[0..dot].clone()
+    out.push(".lrc")
+    out
+}
+
+/// Reads a `<name>.lrc` next to the audio file, if present and non-empty.
+priv fn read_sidecar_lrc(audio: str) -> Option<str> needs { std.sys.Fs } {
+    let p = sidecar_lrc_path(audio)
+    if !(std.sys.Fs.exists(p) ?? false) { return Option.None }
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(p)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    match text {
+        .Some(t) => if t.trim().len() == 0 { Option.None } else { Option.Some(t.clone()) }
+        .None => Option.None
+    }
+}
+
+/// Starts local whisper transcription for `audio`, storing the job directory in state.
+priv fn stt_start(mut s: PlayerState, audio: str) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let model = match find_model() {
+        .Some(m) => m
+        .None => ""
+    }
+    if model.len() == 0 {
+        s.lyrics_status = "No whisper model found (~/.cache/so7o-music/models)."
+        return false
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return false }
+    let stamp = std.perf.now_ns()
+    let dir = "$home/.cache/so7o-music/stt/$stamp"
+    let made: Option<()> = try { std.sys.Fs.make_dir_all(dir)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    if made is .None {
+        s.lyrics_status = "Could not create the transcription work directory."
+        return false
+    }
+    let script = "$dir/run.sh"
+    let wrote: Option<()> = try { std.sys.write_text(script, stt_script())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    if wrote is .None {
+        s.lyrics_status = "Could not write the transcription script."
+        return false
+    }
+    let c = std.sys.command("/bin/sh")
+    std.sys.arg(mut c, script)
+    std.sys.arg(mut c, audio)
+    std.sys.arg(mut c, dir)
+    std.sys.arg(mut c, model)
+    std.sys.arg(mut c, find_whisper_bin())
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child: Option<std.sys.IoChild> = try { Option.Some(std.sys.spawn_io(c, opts)?) } catch { std.sys.IoError { .. } => Option.None }
+    match child {
+        .None => {
+            s.lyrics_status = "Could not start ffmpeg/whisper-cli."
+            false
+        }
+        .Some(ch) => match std.sys.IoChild.detach(move ch) {
+            .Ok(_) => {
+                s.stt_dir = dir
+                s.stt_polls = 0
+                true
+            }
+            .Err(e) => {
+                let std.sys.IoDetachError { child: left, error } = e
+                std.sys.IoChild.abort(move left)
+                let _ = error
+                s.lyrics_status = "Could not detach the transcription job."
+                false
+            }
+        }
+    }
+}
+
+priv fn stt_poll(dir: str) -> SttPoll needs { std.sys.Fs } {
+    if dir.len() == 0 { return SttPoll.Failed("no job") }
+    if (std.sys.Fs.exists("$dir/failed") ?? false) {
+        let why = std.sys.Fs.read_text("$dir/err.txt") ?? ""
+        let tail = if why.len() > 160 { why[why.len() - 160..].clone() } else { why.clone() }
+        return SttPoll.Failed(tail.trim().clone())
+    }
+    if !(std.sys.Fs.exists("$dir/done") ?? false) { return SttPoll.Running }
+    let json: Option<str> = try { Option.Some(std.sys.Fs.read_text("$dir/out.json")?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    match json {
+        .None => SttPoll.Failed("whisper wrote no JSON")
+        .Some(j) => {
+            let lrc = whisper_json_to_lrc(j)
+            if lrc.len() == 0 { SttPoll.Failed("no speech recognised") } else { SttPoll.Done(lrc) }
+        }
+    }
+}
+
+/// Loads lyrics for track `i`: cache → sidecar `.lrc` → automatic whisper transcription.
+/// Returns true when a new transcription job was started (the caller schedules the poll).
+priv fn ensure_lyrics(mut s: PlayerState, i: u64) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    if i >= s.tracks.len() { return false }
+    let path = local_path(s.tracks[i])
+    if path.len() == 0 { return false }
+    if s.edit_key != path {
+        s.editing_lyrics = false
+        s.edit_lines = []
+        s.edit_key = ""
+    }
+    s.lyrics_for = path.clone()
+    s.lyrics = []
+    s.lyrics_source = ""
+    s.lyrics_status = ""
+    // Already transcribing this very track: keep the running job.
+    if s.stt_dir.len() > 0 && s.stt_key == path {
+        s.lyrics_status = "Transcribing lyrics with whisper..."
+        return false
+    }
+    // 1. SQLite cache.
+    match music_player.cache_get(path) {
+        .Some(row) => {
+            if row.lrc.len() > 0 {
+                let lines = music_player.parse_lrc(row.lrc, row.synced)
+                if lines.len() > 0 {
+                    s.lyrics = move lines
+                    s.lyrics_source = row.source
+                    remember_ready(mut s, path)
+                    return false
+                }
+            }
+        }
+        .None => {}
+    }
+    // 2. Sidecar LRC next to the audio file.
+    match read_sidecar_lrc(path) {
+        .Some(text) => {
+            let lines = music_player.parse_lrc(text, true)
+            if lines.len() == 0 {
+                let plain = music_player.parse_lrc(text, false)
+                if plain.len() > 0 {
+                    music_player.cache_put(path, text, false, "lrc")
+                    s.lyrics = move plain
+                    s.lyrics_source = "lrc"
+                    remember_ready(mut s, path)
+                    return false
+                }
+            } else {
+                music_player.cache_put(path, text, true, "lrc")
+                s.lyrics = move lines
+                s.lyrics_source = "lrc"
+                remember_ready(mut s, path)
+                return false
+            }
+        }
+        .None => {}
+    }
+    // 3. Auto-transcribe on first play when nothing is cached.
+    if s.stt_dir.len() > 0 { s.stt_dir = ""; s.stt_polls = 0 }
+    if stt_start(mut s, path.clone()) {
+        s.stt_key = path
+        s.lyrics_status = "Transcribing lyrics with whisper..."
+        return true
+    }
+    if s.lyrics_status.len() == 0 { s.lyrics_status = "No lyrics for this track yet." }
+    false
+}
+
+/// Re-runs whisper for the current track, replacing any cached result when done.
+priv fn force_stt(mut s: PlayerState) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let cur = match s.current { .Some(i) => i, .None => return false }
+    if cur >= s.tracks.len() { return false }
+    let path = local_path(s.tracks[cur])
+    if path.len() == 0 { return false }
+    s.stt_dir = ""
+    s.stt_polls = 0
+    if stt_start(mut s, path.clone()) {
+        s.stt_key = path
+        s.lyrics_for = local_path(s.tracks[cur])
+        s.lyrics = []
+        s.lyrics_source = ""
+        s.lyrics_status = "Transcribing lyrics with whisper..."
+        return true
+    }
+    false
+}
+
+priv fn start_track(mut s: PlayerState, idx: u64, autoplay: bool) needs { Audio } {
+    if s.h == 0 || idx >= s.tracks.len() { return }
+    let p = local_path(s.tracks[idx])
+    if p.len() == 0 { return }
+    Audio.set_path(s.h, p)
+    Audio.volume(s.h, s.volume.to_f64())
+    if autoplay { Audio.play(s.h) }
+    s.current = .Some(idx)
+    s.playing = autoplay
+    s.pos = 0.0
+    s.dur = 0.0
+    s.status = ""
+}
+
+/// Play track `idx` (toggling when it is already current) and ensure its lyrics.
+priv fn play_track(mut s: PlayerState, idx: u64) -> bool
+    needs { Audio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    if idx >= s.tracks.len() { return false }
+    let same = match s.current { .Some(c) => c == idx, .None => false }
+    if same && s.h != 0 {
+        Audio.toggle(s.h)
+        s.playing = Audio.is_playing(s.h) != 0
+        if !s.playing { flush_listen(mut s) }
+        return false
+    }
+    let audio = local_path(s.tracks[idx])
+    if audio.len() == 0 || !(std.sys.Fs.exists(audio) ?? false) {
+        s.status = "File not found: $audio"
+        return false
+    }
+    flush_listen(mut s)
+    start_track(mut s, idx, true)
+    record_play_start(mut s, idx)
+    s.stats_plays = load_play_stats()
+    reveal_current(mut s)
+    return ensure_lyrics(mut s, idx)
+}
+
+/// Next/previous track index in `visible` (random other one when shuffling).
+priv fn next_index(s: PlayerState, forward: bool) -> u64 needs { std.sys.Random } {
+    let n = s.visible.len()
+    if n == 0 { return 0 }
+    let at: u64 = 0
+    match s.current {
+        .Some(c) => for k in 0..n { if s.visible[k] == c { at = k; break } }
+        .None => {}
+    }
+    if s.shuffle && n > 1 {
+        let (r, _) = music_player.rand_index(n - 1)
+        let cand = (at + 1 + (r % (n - 1))) % n
+        return s.visible[cand]
+    }
+    let pos = if forward { (at + 1) % n } else if at == 0 { n - 1 } else { at - 1 }
+    s.visible[pos]
+}
+
+/// Recomputes the list shown in the center pane for the active view, search and sort.
+priv fn refresh(mut s: PlayerState) needs { std.sys.Clock } {
+    s.recent_heads = []
+    if s.playlist_open {
+        s.groups = []
+        let out: Vec<u64> = []
+        if s.playlist_sel < s.playlists.len() {
+            let pl = s.playlists[s.playlist_sel]
+            let q = std.text.lower(s.query.trim())
+            for path in pl.paths {
+                for i in 0..s.tracks.len() {
+                    if local_path(s.tracks[i]) == path {
+                        if q.len() == 0 || s.tracks[i].lower.contains(q) { out.push(i) }
+                    }
+                }
+            }
+        }
+        let sorted = sort_visible(s, out, s.sort_kind, s.asc)
+        s.visible = move sorted
+        clamp_list_top(mut s)
+        return
+    }
+    if s.nav == 3 {
+        s.groups = []
+        let idx = music_player.matching(s.tracks.view_of(), s.query, 0, "")
+        let sorted = sort_visible(s, idx, s.recent_sort, s.recent_asc)
+        s.visible = move sorted
+        if s.recent_sort == 3u64 {
+            let last = ""
+            for pos in 0..s.visible.len() {
+                let t = s.tracks[s.visible[pos]]
+                let lab = recent_date_label(t.added_at)
+                if lab != last {
+                    s.recent_heads.push(lab.clone())
+                    last = lab.clone()
+                } else {
+                    s.recent_heads.push("")
+                }
+            }
+        } else {
+            for pos in 0..s.visible.len() { s.recent_heads.push("") }
+        }
+        clamp_list_top(mut s)
+        return
+    }
+    if s.nav == 0 {
+        s.groups = []
+        let idx = music_player.matching(s.tracks.view_of(), s.query, 0, "")
+        let sorted = sort_visible(s, idx, s.sort_kind, s.asc)
+        s.visible = move sorted
+        clamp_list_top(mut s)
+        return
+    }
+    let mode: u64 = if s.nav == 1 { 2 } else { 1 }
+    if s.drill_kind != 0 {
+        s.groups = []
+        let idx = music_player.matching(s.tracks.view_of(), s.query, mode, s.drill_key)
+        if s.nav == 1 {
+            // Album view: original release order by default, or an explicit Title/Plays/Loved sort.
+            let sorted = sort_visible(s, idx, s.album_sort, s.asc)
+            s.visible = move sorted
+        } else {
+            let sorted = sort_visible(s, idx, s.sort_kind, s.asc)
+            s.visible = move sorted
+        }
+        clamp_list_top(mut s)
+        return
+    }
+    s.visible = []
+    s.groups = music_player.groups_for(s.tracks.view_of(), s.query, mode)
+    s.list_top = 0u64
+}
+
+/// Opens a folder: scans audio files, reads tags, loads saved playlists and cached-lyric keys.
+/// Recursively scans `dir`, reads tags, persists the folder's tracks to the SQLite
+/// library cache, and returns the raw scanned tracks (empty when none found).
+priv fn scan_into_library(dir: str) -> Vec<music_player.Track>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env }
+{
+    let mut_tracks = music_player.scan_folder(dir)
+    if mut_tracks.len() == 0 { return mut_tracks }
+    music_player.load_local_tags(mut mut_tracks)
+    save_folder(dir, mut_tracks.view_of())
+    mut_tracks
+}
+
+priv fn open_folder(mut s: PlayerState, dir: str)
+    needs { Audio, std.sys.Clock, std.sys.Fs, std.sys.Env }
+{
+    let scanned_tracks = scan_into_library(dir)
+    let scanned = scanned_tracks.len()
+    if scanned == 0 {
+        s.status = "No mp3/flac/m4a/wav files found in that folder."
+        return
+    }
+    if s.h != 0 { Audio.pause(s.h) }
+    let lib = load_library()
+    if lib.len() > 0 {
+        s.tracks = move lib
+    } else {
+        s.tracks = move scanned_tracks
+    }
+    s.folder = dir.clone()
+    save_last_folder(dir)
+    s.lyrics_ready = music_player.cache_lyric_paths()
+    s.nav = 0
+    s.drill_kind = 0
+    s.drill_key = ""
+    s.playlist_open = false
+    s.query = ""
+    s.current = .None
+    s.playing = false
+    s.pos = 0.0
+    s.dur = 0.0
+    s.lyrics = []
+    s.lyrics_source = ""
+    s.lyrics_status = ""
+    s.lyrics_for = ""
+    s.editing_lyrics = false
+    s.edit_lines = []
+    s.edit_key = ""
+    s.stt_dir = ""
+    s.stt_key = ""
+    s.stt_polls = 0
+    s.add_track = .None
+    refresh(mut s)
+    s.status = "Scanned $scanned tracks in $dir  ·  ${s.tracks.len()} in library"
+}
+
+priv fn save_playlists_state(s: PlayerState) needs { std.sys.Env, std.sys.Fs } {
+    save_playlists(s.playlists.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+/// Animated four-bar equalizer drawn on the header of the playing row.
+priv fn paint_equalizer(mut c: ui.canvas.Ctx, size: f32, t: ui.Time, ink: ui.Color) {
+    let secs = ui.Time.seconds(t)
+    let st = ui.canvas.StrokeStyle { width: 2.4, ink, caps: ui.CAP_ROUND }
+    for i in 0..4 {
+        let phase = secs * (5.0 + i.to_f64() * 1.7) + i.to_f64() * 1.3
+        let h = 0.30 + 0.60 * std.f64.abs(std.f64.sin(phase))
+        let x = size * (0.18 + i.to_f32() * 0.21)
+        let half = size * 0.42 * h.to_f32()
+        let mid = size * 0.5
+        c.line(ui.canvas.Pt.new(x, mid - half), ui.canvas.Pt.new(x, mid + half), st)
+    }
+}
+
+/// Clickable transport icon (32pt) for the now-playing pane.
+priv fn transport_btn(mut v: ui.View<Msg>, key: str, icon_name: str, label: str, ink: ui.Color, t: AppTheme, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .None
+        hover_bg: .Some(t.hover)
+        pressed_bg: .Some(t.selected)
+        radius: 8.0
+        pad: ui.Insets.zero()
+    })
+    v.col(key, ui.Box { style: st, w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        icon(mut v, "g", icon_name, 18.0, ink)
+    }
+    tip_on(mut v, label)
+}
+
+/// Round primary play/pause button (44pt).
+priv fn play_circle(mut v: ui.View<Msg>, key: str, playing: bool, t: AppTheme, move msg: Msg) {
+    let bg = t.accent
+    let fg = t.accent_fg
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(ui.Color.over_srgb(bg, fg, 0.12))
+        pressed_bg: .Some(ui.Color.over_srgb(bg, fg, 0.22))
+        radius: 999.0
+        corners: .Circle
+        pad: ui.Insets.zero()
+    })
+    v.col(key, ui.Box { style: st, w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(if playing { "Pause" } else { "Play" })
+        icon(mut v, "g", if playing { "pause" } else { "play" }, 20.0, fg)
+    }
+    tip_on(mut v, if playing { "Pause" } else { "Play" })
+}
+
+/// Sidebar navigation row (Songs / Albums / Artists / playlist / theme).
+priv fn nav_row<Msg>(mut v: ui.View<Msg>, key: str, icon_name: str, active: bool, label: str, trailing: str, t: AppTheme, move msg: Msg) {
+    let bg = if active { t.selected } else { t.bg.with_alpha(0.0) }
+    let ink = if active { t.text } else { t.muted }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(if active { t.selected } else { t.hover })
+        pressed_bg: .Some(t.selected)
+        radius: 6.0
+        pad: ui.Insets.xy(9.0, 0.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 9.0 }) { mut v =>
+        v.on_click(move msg)
+        if active { v.describe(ui.SELECTED, "") }
+        icon(mut v, "ic", icon_name, 16.0, ink)
+        let label_st = v.style(ui.Style {
+            font: ui.Font.sized(13.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+            color: .Some(ink),
+        })
+        v.text_box("t", clip_str(label, 24), .Fill, .Hug, label_st)
+        if trailing.len() > 0 {
+            v.text("n", trailing, v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.faint) }))
+        }
+    }
+}
+
+/// One row in the center track list (click plays, trailing controls act on the track).
+priv fn track_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    num: u64,
+    title: str,
+    sub: str,
+    is_cur: bool,
+    is_playing: bool,
+    transcribing: bool,
+    has_lyrics: bool,
+    in_playlist: bool,
+    plays: u64,
+    loved: bool,
+    track_idx: u64,
+    s: PlayerState,
+    t: AppTheme,
+) {
+    let bg = if is_cur { t.accent_soft } else { t.bg.with_alpha(0.0) }
+    let row_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(if is_cur { t.accent_soft } else { t.hover })
+        radius: 7.0
+        pad: ui.Insets.xy(6.0, 0.0)
+    })
+    v.row(key, ui.Box { style: row_st, w: .Fill, h: .Fixed { pt: 42.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        // Main clickable area (title + subtitle + leading state).
+        v.row("main", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.on_click(.Play(track_idx))
+            let mark_st = v.style(ui.Style {
+                font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Center),
+                color: .Some(t.faint),
+                text_trim: .Cap,
+            })
+            v.col("lead", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                if is_playing {
+                    v.canvas("eq", ui.Size { w: 18.0, h: 18.0 }) { mut c, tm => paint_equalizer(mut c, 18.0, tm, t.accent) }
+                } else if is_cur {
+                    icon(mut v, "cur", "audio-lines", 16.0, t.accent)
+                } else {
+                    v.text("n", "${num + 1}", mark_st)
+                }
+            })
+            v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                let title_st = v.style(ui.Style {
+                    font: ui.Font.sized(13.5, if is_cur { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }),
+                    color: .Some(if is_cur { t.text } else { t.text }),
+                })
+                v.text_box("title", clip_str(title, 52), .Fill, .Hug, title_st)
+                if sub.len() > 0 {
+                    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+                    v.text_box("sub", clip_str(sub, 58), .Fill, .Hug, sub_st)
+                }
+            }
+        }
+        // Plays count column.
+        let plays_txt = if plays > 0u64 { "${plays}" } else { "" }
+        v.text_box("plays", plays_txt, .Fixed { pt: 44.0 }, .Hug, v.style(ui.Style {
+            font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Right),
+            color: .Some(if plays > 0u64 { t.muted } else { t.faint }),
+            text_trim: .Cap,
+        }))
+        // Loved heart column (clickable, accent when in the Loved playlist).
+        v.col("love", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }, |mut v| {
+            row_icon(mut v, "hbtn", "heart", if loved { "Remove from Loved" } else { "Add to Loved" }, t,
+                if loved { t.accent } else { t.faint }, .ToggleLovedAt(track_idx))
+            tip_on(mut v, if loved { "Loved — click to remove" } else { "Click to add to Loved" })
+        })
+        // Fixed-width lyrics/transcribing slot so Plays and Loved columns never shift.
+        v.col("mark", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center }, |mut v| {
+            if transcribing {
+                spinner(mut v, "sp", 16.0, t.accent)
+                v.describe_image("Transcribing lyrics")
+            } else if has_lyrics {
+                icon(mut v, "lyr", "captions", 15.0, t.faint)
+                v.describe_image("Lyrics available")
+            }
+        })
+        // Row action: add-to-playlist or remove-from-playlist.
+        if in_playlist {
+            row_icon(mut v, "rm", "x", "Remove from playlist", t, t.faint, .RemoveFromPlaylist(track_idx))
+            tip_on(mut v, "Remove from this playlist")
+        } else {
+            row_icon(mut v, "add", "plus", "Add to playlist", t, t.faint, .AddToOpen(track_idx))
+            tip_on(mut v, "Add to one or more playlists")
+        }
+    }
+}
+
+/// Center-pane group row (album or artist collection).
+priv fn group_row(mut v: ui.View<Msg>, key: str, icon_name: str, name: str, count: u64, t: AppTheme) {
+    let st = v.style(ui.Style {
+        bg: .Some(t.bg.with_alpha(0.0))
+        hover_bg: .Some(t.hover)
+        radius: 7.0
+        pad: ui.Insets.xy(8.0, 0.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, gap: 12.0 }) { mut v =>
+        v.on_click(.OpenGroup(name.clone()))
+        icon(mut v, "ic", icon_name, 18.0, t.muted)
+        let name_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(t.text) })
+        v.text_box("name", clip_str(name, 48), .Fill, .Hug, name_st)
+        v.text("count", "$count track${if count == 1 { "" } else { "s" }}", v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.faint) }))
+        icon(mut v, "go", "chevron-right", 16.0, t.faint)
+    }
+}
+
+
+/// Whether the Omarchy wallpaper backdrop is currently drawn.
+priv fn bg_visible(s: PlayerState) -> bool {
+    s.bg_on && s.bg_opacity > 0.02
+}
+
+/// Scrim / panel / center opacity derived from the user's background-blend slider.
+priv fn alpha_cap(a: f32) -> f32 { if a > 0.985 { 0.985 } else if a < 0.0 { 0.0 } else { a } }
+priv fn blend_scrim(s: PlayerState) -> f32 { 0.84 - 0.44 * s.bg_opacity }
+priv fn blend_panel(s: PlayerState) -> f32 { 0.99 - 0.20 * s.bg_opacity }
+priv fn blend_center(s: PlayerState) -> f32 { 0.99 - 0.22 * s.bg_opacity }
+
+
+
+/// Human-readable byte size (B / KB / MB / GB).
+priv fn fmt_bytes(n: u64) -> str {
+    if n < 1024u64 { return "$n B" }
+    if n < 1_048_576u64 { return "${n / 1024u64} KB" }
+    if n < 1_073_741_824u64 {
+        let tenths = n / 104_857u64
+        return "${tenths / 10u64}.${tenths % 10u64} MB"
+    }
+    let tenths = n / 107_374_182u64
+    "${tenths / 10u64}.${tenths % 10u64} GB"
+}
+
+/// Recomputes the counts, folder list and sizes shown in the Settings view.
+priv fn refresh_stats(mut s: PlayerState) needs { std.sys.Env, std.sys.Fs } {
+    s.stats_folders = folder_stats()
+    let lib = library_file()
+    let lyr = music_player.cache_file()
+    let root = app_data_root()
+    s.stats_lib_path = lib.clone()
+    s.stats_lyrics_path = lyr.clone()
+    s.stats_data_path = root.clone()
+    s.stats_lib_bytes = file_size(lib)
+    s.stats_lyrics_bytes = file_size(lyr)
+    s.stats_data_bytes = path_size(root)
+    s.stats_lyric_count = music_player.cache_lyric_paths().len()
+    let ps = load_play_stats()
+    let total_plays: u64 = 0
+    let total_ms: u64 = 0
+    let artists = std.Map.with_capacity<str, u64>(ps.len() + 1u64)
+    for p in ps {
+        total_plays += p.plays
+        total_ms += p.listened_ms
+        if p.artist.len() > 0 {
+            let cur = artists.get(p.artist) ?? 0
+            artists.insert(p.artist.clone(), cur + p.plays)
+        }
+    }
+    s.stats_total_plays = total_plays
+    s.stats_total_ms = total_ms
+    let keys = artists.keys()
+    keys.sort_by(|a: str, b: str| -> std.Ordering { (artists.get(b) ?? 0).cmp(artists.get(a) ?? 0) })
+    let tops: Vec<NameCount> = []
+    for k in keys {
+        if tops.len() < 5u64 {
+            tops.push(NameCount { name: k.clone(), count: artists.get(k) ?? 0 })
+        }
+    }
+    s.stats_top_artists = move tops
+    s.stats_plays = move ps
+}
+
+/// Copies the Copy-only AppTheme field by field so a borrowed palette can be returned.
+priv fn copy_palette(p: AppTheme) -> AppTheme {
+    AppTheme {
+        light: p.light, bg: p.bg, panel: p.panel, card: p.card, hover: p.hover,
+        selected: p.selected, border: p.border, input: p.input, text: p.text,
+        muted: p.muted, faint: p.faint, primary: p.primary, primary_fg: p.primary_fg,
+        secondary: p.secondary, secondary_fg: p.secondary_fg, accent: p.accent,
+        accent_fg: p.accent_fg, accent_soft: p.accent_soft, destructive: p.destructive,
+        destructive_fg: p.destructive_fg, ring: p.ring,
+    }
+}
+
+priv fn theme_total(s: PlayerState) -> u64 { THEME_COUNT + s.pulled.len() }
+
+priv fn palette_of(s: PlayerState, i: u64) -> AppTheme {
+    if i < THEME_COUNT { return theme_palette(i) }
+    let k = i - THEME_COUNT
+    if k < s.pulled.len() { return copy_palette(s.pulled[k].palette) }
+    theme_palette(0u64)
+}
+
+priv fn current_palette(s: PlayerState) -> AppTheme { palette_of(s, s.theme) }
+
+priv fn label_of(s: PlayerState, i: u64) -> str {
+    if i < THEME_COUNT { return theme_label(i).clone() }
+    let k = i - THEME_COUNT
+    if k < s.pulled.len() { return s.pulled[k].name.clone() }
+    ""
+}
+
+priv fn light_of(s: PlayerState, i: u64) -> bool {
+    if i < THEME_COUNT { return theme_is_light(i) }
+    let k = i - THEME_COUNT
+    if k < s.pulled.len() { return s.pulled[k].palette.light }
+    false
+}
+
+priv fn id_of(s: PlayerState, i: u64) -> str {
+    if i < THEME_COUNT { return theme_id(i).clone() }
+    let k = i - THEME_COUNT
+    if k < s.pulled.len() { return "pulled:${s.pulled[k].slug}" }
+    ""
+}
+
+
+/// Tabs in the Theme view: 0 Blood default, 1 Curated, 2 Omarchy, 3 Pulled.
+priv fn tab_for_theme(s: PlayerState, i: u64) -> u64 {
+    if i < THEME_DEFAULT_COUNT { return 0u64 }
+    if i < THEME_CURATED_START + THEME_CURATED_COUNT { return 1u64 }
+    if i < THEME_OMARCHY_START + THEME_OMARCHY_COUNT { return 2u64 }
+    3u64
+}
+
+/// Path of the wallpaper the active theme/selection wants right now ("" for none).
+/// User-uploaded background wins when selected, then the pulled theme's chosen
+/// background, then the built-in Omarchy asset.
+priv fn current_bg_path(s: PlayerState) -> str needs { std.sys.Env, std.sys.Fs } {
+    if s.no_bg { return "" }
+    if s.use_builtin_bg.len() > 0 {
+        let bp = find_default_bg(s.use_builtin_bg)
+        if bp.len() > 0 { return bp }
+    }
+    if s.use_user_bg.len() > 0 {
+        let up = user_bg_path(s.use_user_bg)
+        if up.len() > 0 && (std.sys.Fs.exists(up) ?? false) { return up }
+    }
+    if s.theme >= THEME_COUNT {
+        let k = s.theme - THEME_COUNT
+        if k < s.pulled.len() { return pulled_bg_path(s.pulled[k]) }
+        return ""
+    }
+    let slug = theme_wallpaper_slug(s.theme)
+    if slug.len() == 0 { return "" }
+    if s.theme >= THEME_OMARCHY_START && s.theme < THEME_OMARCHY_START + THEME_OMARCHY_COUNT {
+        let ix = s.theme - THEME_OMARCHY_START
+        if ix < s.builtin_bgs.len() {
+            let set = s.builtin_bgs[ix]
+            if set.sel < set.stems.len() {
+                let dir = find_wallpaper_dir(set.slug)
+                if dir.len() > 0 {
+                    let p = "$dir/${set.stems[set.sel]}.jpg"
+                    if std.sys.Fs.exists(p) ?? false { return p }
+                }
+            }
+        }
+    }
+    find_wallpaper(slug)
+}
+
+/// Cache key for the uploaded backdrop: differs when the image, the theme (when
+/// adapting colours) or the adapt switch changes.
+priv fn bg_want_key(s: PlayerState) -> str needs { std.sys.Env, std.sys.Fs } {
+    let p = current_bg_path(s)
+    if p.len() == 0 { return "" }
+    if s.adapt_bg { return "$p|adapt|${id_of(s, s.theme)}|${s.theme}" }
+    p
+}
+
+/// Lowercase filename-safe stem from a path (`/x/My Photo.png` -> `My-Photo`).
+priv fn file_stem(path: str) -> str {
+    let slash: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == 47u8 { slash = i } }
+    let base = if slash > 0 { path[slash + 1..].clone() } else { path.clone() }
+    let dot: u64 = 0
+    for i in 0..base.len() { if base.byte(i) == 46u8 { dot = i; break } }
+    let stem = if dot > 0 { base[0..dot].clone() } else { base.clone() }
+    let out = ""
+    for i in 0..stem.len() {
+        let c = stem.byte(i)
+        let keep = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8
+        if keep { out.push(stem[i..i + 1].clone()) } else if c == 32u8 { out.push("-") }
+    }
+    if out.len() == 0 { "background" } else { out }
+}
+
+/// Writes the pull job's shell script (fetch marketplace page -> repo -> colors.toml
+/// and every background, downscaled with sips to 1280px JPEG).
+priv fn pull_script_text() -> str {
+    let p = "#!/bin/sh\n"
+    p.push("PATH=\"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$$PATH\"\n")
+    p.push("q=\"$$1\"; work=\"$$2\"; themes=\"$$3\"\n")
+    p.push("url=\"$$q\"\n")
+    p.push("case \"$$url\" in http*) ;; *) url=\"https://themes.omarchy.org/themes/$$q\" ;; esac\n")
+    p.push("if ! curl -fsSL \"$$url\" -o \"$$work/page.html\" 2>\"$$work/log.txt\"; then echo \"Could not fetch the theme page\" > \"$$work/failed\"; exit 1; fi\n")
+    p.push("repo=$$(grep -oE 'omarchy theme install https://github.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' \"$$work/page.html\" | head -1 | awk '{print $$NF}')\n")
+    p.push("if [ -z \"$$repo\" ]; then repo=$$(grep -oE 'href=\"https://github.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\"' \"$$work/page.html\" | head -1 | sed 's/.*href=\"//;s/\"//'); fi\n")
+    p.push("if [ -z \"$$repo\" ]; then echo \"No GitHub repository found on the theme page\" > \"$$work/failed\"; exit 1; fi\n")
+    p.push("name=$$(grep -oE '<h1[^>]*>[^<]+' \"$$work/page.html\" | head -1 | sed 's/.*>//;s/^ *//;s/ *$$//')\n")
+    p.push("if [ -z \"$$name\" ]; then name=$$(basename \"$$repo\"); fi\n")
+    p.push("slug=$$(basename \"$$repo\" | sed 's/^omarchy-//;s/-omarchy//;s/-theme$$//' | tr -cd 'A-Za-z0-9_.-')\n")
+    p.push("if [ -z \"$$slug\" ]; then slug=theme-$$(date +%s); fi\n")
+    p.push("dest=\"$$themes/$$slug\"\n")
+    p.push("rm -rf \"$$work/clone\" \"$$dest\"\n")
+    p.push("mkdir -p \"$$themes\" \"$$dest/backgrounds\"\n")
+    p.push("if ! git clone -q --depth 1 \"$$repo\" \"$$work/clone\" >>\"$$work/log.txt\" 2>&1; then echo \"git clone failed\" > \"$$work/failed\"; exit 1; fi\n")
+    p.push("cp \"$$work/clone/colors.toml\" \"$$dest/colors.toml\" 2>/dev/null || true\n")
+    p.push("cp \"$$work/page.html\" \"$$dest/page.html\"\n")
+    p.push("i=0\n")
+    p.push("for f in \"$$work/clone/backgrounds/\"*; do\n")
+    p.push("  [ -f \"$$f\" ] || continue\n")
+    p.push("  case \"$$f\" in *.jpg|*.jpeg|*.JPG|*.JPEG|*.png|*.PNG|*.webp|*.WEBP|*.bmp|*.BMP) ;; *) continue ;; esac\n")
+    p.push("  base=$$(basename \"$$f\"); stem=$${base%.*}\n")
+    p.push("  stem=$$(printf '%s' \"$$stem\" | tr ' ' '-' | tr -cd 'A-Za-z0-9_.-')\n")
+    p.push("  [ -n \"$$stem\" ] || stem=bg$$i\n")
+    p.push("  if ! sips -Z 1280 -s format jpeg -s formatOptions 70 \"$$f\" --out \"$$dest/backgrounds/$$stem.jpg\" >/dev/null 2>&1; then cp \"$$f\" \"$$dest/backgrounds/$$stem.jpg\" 2>/dev/null || true; fi\n")
+    p.push("  i=$$((i+1))\n")
+    p.push("done\n")
+    p.push("printf 'name=%s\\nsource=%s\\n' \"$$name\" \"$$repo\" > \"$$dest/meta.txt\"\n")
+    p.push("echo \"$$slug\" > \"$$work/slug.txt\"\n")
+    p.push("rm -rf \"$$work/clone\"\n")
+    p.push("echo ok > \"$$work/done\"\n")
+    p
+}
+
+/// Starts a detached marketplace pull job for `query` (slug or theme page URL).
+priv fn pull_start(mut s: PlayerState, query: str) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let home = std.sys.Env.var("HOME") ?? ""
+    let root = pulled_root()
+    if home.len() == 0 || root.len() == 0 { return false }
+    let stamp = std.perf.now_ns()
+    let dir = "$home/.cache/so7o-music/omarchy-pull/$stamp"
+    let made: Option<()> = try { std.sys.Fs.make_dir_all(dir)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    if made is .None { s.pull_status = "Could not create the pull work directory."; return false }
+    let script = "$dir/run.sh"
+    let wrote: Option<()> = try { std.sys.write_text(script, pull_script_text())?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    if wrote is .None { s.pull_status = "Could not write the pull script."; return false }
+    let c = std.sys.command("/bin/sh")
+    std.sys.arg(mut c, script)
+    std.sys.arg(mut c, query)
+    std.sys.arg(mut c, dir)
+    std.sys.arg(mut c, root)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child: Option<std.sys.IoChild> = try { Option.Some(std.sys.spawn_io(c, opts)?) } catch { std.sys.IoError { .. } => Option.None }
+    match child {
+        .None => { s.pull_status = "Could not start the theme pull."; false }
+        .Some(ch) => match std.sys.IoChild.detach(move ch) {
+            .Ok(_) => {
+                s.pull_dir = dir
+                s.pull_polls = 0
+                true
+            }
+            .Err(e) => {
+                let std.sys.IoDetachError { child: left, error } = e
+                std.sys.IoChild.abort(move left)
+                let _ = error
+                s.pull_status = "Could not detach the theme pull."
+                false
+            }
+        }
+    }
+}
+
+enum PullPoll { Running, Done(str), Failed(str) }
+
+priv fn pull_poll(dir: str) -> PullPoll needs { std.sys.Fs } {
+    if dir.len() == 0 { return PullPoll.Failed("no job") }
+    if (std.sys.Fs.exists("$dir/failed") ?? false) {
+        let why = std.sys.Fs.read_text("$dir/failed") ?? ""
+        return PullPoll.Failed(why.trim().clone())
+    }
+    if !(std.sys.Fs.exists("$dir/done") ?? false) { return PullPoll.Running }
+    let slug = std.sys.Fs.read_text("$dir/slug.txt") ?? ""
+    PullPoll.Done(slug.trim().clone())
+}
+
+
+/// Compact-mode sidebar trigger (shadcn-style PanelLeft button). Shown in every view's
+/// header when the window is narrow enough that the sidebar auto-collapses.
+priv fn sidebar_toggle(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
+    if v.width() < 940.0 {
+        icon_button(mut v, "sidebar_toggle", "panel-left", if s.sidebar_open { "Hide sidebar" } else { "Show sidebar" }, .Outline, t, .ToggleSidebar)
+        tip_on(mut v, if s.sidebar_open { "Hide the sidebar" } else { "Show the sidebar" })
+    }
+}
+
+priv fn draw_sidebar(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme, opaque: bool) {
+    let panel_bg = if opaque { t.panel } else if bg_visible(s) { t.panel.with_alpha(blend_panel(s)) } else { t.panel }
+    let panel_st = v.style(ui.Style { bg: .Some(panel_bg), pad: ui.Insets { left: 12.0, top: 14.0, right: 12.0, bottom: 12.0 } })
+    let section_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+        color: .Some(t.faint),
+    })
+    v.col("side", ui.Box { style: panel_st, w: .Fixed { pt: 232.0 }, h: .Fill, gap: 6.0 }) { mut v =>
+        // Brand
+        v.row("brand", ui.Box { align: .Center, gap: 7.0, h: .Hug, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+            icon(mut v, "logo", "music-2", 18.0, t.accent)
+            v.text("name", "So7o Music", v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD), color: .Some(t.text) }))
+            v.space()
+            badge(mut v, "local", "LOCAL", t.panel, t.muted, t.border)
+        }
+        button_wide_icon(mut v, "open_folder", "Open folder", "folder-open", .Outline, t, .OpenFolder)
+        tip_on(mut v, "Choose a folder to scan recursively into your library")
+        // Library nav
+        v.col("lib", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.label_styled("Library", section_st)
+            nav_row(mut v, "nav_songs", "library", !s.playlist_open && !s.themes_open && !s.settings_open && !s.about_open && s.nav == 0, "Songs", "${s.tracks.len()}", t, .Nav(0))
+            nav_row(mut v, "nav_recent", "history", !s.playlist_open && !s.themes_open && !s.settings_open && !s.about_open && s.nav == 3, "Recent", "", t, .Nav(3))
+            tip_on(mut v, "Recently added songs, newest first, grouped by date")
+            nav_row(mut v, "nav_albums", "disc-3", !s.playlist_open && !s.themes_open && !s.settings_open && !s.about_open && s.nav == 1, "Albums", "", t, .Nav(1))
+            nav_row(mut v, "nav_artists", "users", !s.playlist_open && !s.themes_open && !s.settings_open && !s.about_open && s.nav == 2, "Artists", "", t, .Nav(2))
+        }
+        separator(mut v, "sep1", t.border)
+        // Playlists section
+        v.row("pl_head", ui.Box { align: .Center, h: .Hug, gap: 6.0 }) { mut v =>
+            v.label_styled("Playlists", section_st)
+            v.space()
+            row_icon(mut v, "pl_add", "plus", "New playlist", t, t.muted, .NewPlaylistOpen)
+        }
+        if s.new_pl_open {
+            let fld = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 } }
+            v.field("new_pl_name", "Playlist name", s.new_pl_name, fld, |move text| .NewPlaylistName(move text))
+            v.row("new_pl_actions", ui.Box { align: .Center, gap: 6.0, h: .Hug }) { mut v =>
+                button_sized(mut v, "new_pl_create", "Create", .Primary, .Sm, t, .CreatePlaylist)
+                button_sized(mut v, "new_pl_cancel", "Cancel", .Ghost, .Sm, t, .NewPlaylistCancel)
+            }
+        }
+        v.scroll("pl_list", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+            if s.playlists.len() == 0 {
+                v.text_box("pl_empty", "No playlists yet. Create one, then add songs with +.", .Fill, .Hug,
+                    v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) }))
+            }
+            for pi in 0..s.playlists.len() {
+                let pl = s.playlists[pi]
+                let active = s.playlist_open && !s.themes_open && !s.settings_open && !s.about_open && s.playlist_sel == pi
+                nav_row(mut v, "pl$pi", "list-music", active, pl.name.clone(), "${pl.paths.len()}", t, .PickPlaylist(pi))
+            }
+        }
+        separator(mut v, "sep2", t.border)
+        // Appearance toggle (follows macOS at launch, toggled here).
+        nav_row(mut v, "theme", "palette", s.themes_open, "Theme", clip_str(label_of(s, s.theme), 16), t, .OpenThemes)
+        tip_on(mut v, "Themes, wallpapers and background blending")
+        nav_row(mut v, "settings", "settings", s.settings_open, "Settings", "", t, .OpenSettings)
+        nav_row(mut v, "about", "info", s.about_open, "About", "", t, .OpenAbout)
+        if s.folder.len() > 0 {
+            let folder_st = v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Left), color: .Some(t.muted), text_trim: .Cap })
+            v.row("folder_row", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, gap: 4.0 }) { mut v =>
+                v.text_box("folder", s.folder, .Fill, .Hug, folder_st)
+                row_icon(mut v, "rescan", "refresh-cw", "Rescan folder", t, t.muted, .RescanFolder)
+                tip_on(mut v, "Rescan this folder and its subfolders into the library cache")
+            }
+        }
+    }
+}
+
+
+/// Number of selectable Omarchy/pulled background images a theme ships with.
+priv fn bg_count_for_theme(s: PlayerState, i: u64) -> u64 {
+    if i >= THEME_COUNT {
+        let k = i - THEME_COUNT
+        if k < s.pulled.len() { return s.pulled[k].backgrounds.len() }
+        return 0u64
+    }
+    if i >= THEME_OMARCHY_START && i < THEME_OMARCHY_START + THEME_OMARCHY_COUNT {
+        let ix = i - THEME_OMARCHY_START
+        if ix < s.builtin_bgs.len() { return s.builtin_bgs[ix].stems.len() }
+    }
+    0u64
+}
+
+/// One palette row in the Theme picker: swatch (background, primary, destructive,
+/// foreground "Aa"), name, mode badge and a check when active.
+priv fn theme_row(mut v: ui.View<Msg>, i: u64, s: PlayerState, active: bool, t: AppTheme) {
+    let pal = palette_of(s, i)
+    let label = label_of(s, i)
+    let row_style = v.style(ui.Style {
+        bg: .Some(if active { t.accent_soft } else { t.bg.with_alpha(0.0) })
+        hover_bg: .Some(if active { t.accent_soft } else { t.hover })
+        radius: 7.0
+        pad: ui.Insets.xy(8.0, 0.0)
+    })
+    v.row("th$i", ui.Box { style: row_style, w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, gap: 12.0 }) { mut v =>
+        v.on_click(.ApplyTheme(i))
+        if active { v.describe(ui.SELECTED, "") }
+        let sw_st = v.style(ui.Style {
+            bg: .Some(pal.bg)
+            border_w: 1.0
+            border: .Some(pal.border)
+            radius: 6.0
+        })
+        v.row("sw", ui.Box { style: sw_st, w: .Fixed { pt: 46.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
+            let bar_a = v.style(ui.Style { bg: .Some(pal.primary), radius: 2.0 })
+            v.rect("a", ui.Box { style: bar_a, w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 14.0 } })
+            let bar_b = v.style(ui.Style { bg: .Some(pal.destructive), radius: 2.0 })
+            v.rect("b", ui.Box { style: bar_b, w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 14.0 } })
+            let aa = v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center), color: .Some(pal.text), text_trim: .Cap })
+            v.text("aa", "Aa", aa)
+        }
+        let name_st = v.style(ui.Style {
+            font: ui.Font.sized(13.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }),
+            color: .Some(t.text),
+        })
+        v.text_box("name", clip_str(label, 30), .Fill, .Hug, name_st)
+        let bg_n = bg_count_for_theme(s, i)
+        if bg_n > 0u64 {
+            v.row("bgn", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 3.0 }, |mut v| {
+                icon(mut v, "ic", "image", 12.0, t.muted)
+                v.text("n", "${bg_n}", v.style(ui.Style {
+                    font: ui.Font.aligned(10.5, ui.FACE_SEMIBOLD, .Center),
+                    color: .Some(t.muted),
+                    text_trim: .Cap,
+                }))
+            })
+            tip_on(mut v, "$bg_n background image${if bg_n == 1 { "" } else { "s" }} — see the Wallpaper tab")
+        }
+        badge(mut v, "mode", if pal.light { "Light" } else { "Dark" }, t.card, t.muted, t.border)
+        if active {
+            icon(mut v, "check", "check", 16.0, t.accent)
+        }
+    }
+}
+
+/// Selectable row in the Backgrounds list (theme wallpaper or uploaded image).
+priv fn bg_option_row(mut v: ui.View<Msg>, key: str, label: str, selected: bool, t: AppTheme, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if selected { t.accent_soft } else { t.bg.with_alpha(0.0) })
+        hover_bg: .Some(if selected { t.accent_soft } else { t.hover })
+        radius: 5.0
+        pad: ui.Insets.xy(6.0, 0.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        v.on_click(move msg)
+        if selected { v.describe(ui.SELECTED, "") }
+        v.col("lead", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center }) { mut v =>
+            if selected { icon(mut v, "ck", "check", 12.0, t.accent) }
+        }
+        v.text_box("l", clip_str(label, 34), .Fill, .Hug, v.style(ui.Style {
+            font: ui.Font.aligned(12.5, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Left),
+            color: .Some(if selected { t.accent } else { t.text }),
+            text_trim: .Cap,
+        }))
+    }
+}
+
+/// Human label for an uploaded background: numeric/opaque file stems (photo
+/// exports like `1000009140`) become "Your background N"; real names stay as-is.
+priv fn bg_friendly_label(stem: str, idx: u64) -> str {
+    if stem.len() == 0 { return "Your background ${idx + 1}" }
+    let numeric = true
+    for i in 0..stem.len() {
+        let b = stem.byte(i)
+        if !(b >= 48u8 && b <= 57u8) { numeric = false }
+    }
+    if numeric { return "Your background ${idx + 1}" }
+    stem.clone()
+}
+
+/// Selectable row for a user-uploaded background with a trailing delete control.
+priv fn bg_user_row(mut v: ui.View<Msg>, key: str, label: str, selected: bool, t: AppTheme, move select_msg: Msg, move delete_msg: Msg) {
+    let outer_st = v.style(ui.Style {
+        bg: .Some(if selected { t.accent_soft } else { t.bg.with_alpha(0.0) })
+        hover_bg: .Some(if selected { t.accent_soft } else { t.hover })
+        radius: 5.0
+        pad: ui.Insets { left: 6.0, top: 0.0, right: 2.0, bottom: 0.0 }
+    })
+    v.row(key, ui.Box { style: outer_st, w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 4.0 }) { mut v =>
+        v.row("main", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.on_click(move select_msg)
+            if selected { v.describe(ui.SELECTED, "") }
+            v.col("lead", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center }) { mut v =>
+                if selected { icon(mut v, "ck", "check", 12.0, t.accent) }
+            }
+            v.text_box("l", clip_str(label, 30), .Fill, .Hug, v.style(ui.Style {
+                font: ui.Font.aligned(12.5, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Left),
+                color: .Some(if selected { t.accent } else { t.text }),
+                text_trim: .Cap,
+            }))
+        }
+        row_icon(mut v, "del", "trash-2", "Delete background", t, t.faint, move delete_msg)
+    }
+}
+
+/// Center-pane Theme picker: background blending/selection, marketplace pull,
+/// then the default, curated, Omarchy and pulled theme lists.
+priv fn draw_themes(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
+    let title_st = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let sec_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(t.muted) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let grp_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let lbl_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), color: .Some(t.muted), text_trim: .Cap })
+    let center_bg = if bg_visible(s) { t.bg.with_alpha(blend_center(s)) } else { t.bg }
+    let center_st = v.style(ui.Style { bg: .Some(center_bg), pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 12.0 } })
+    v.col("themes", ui.Box { style: center_st, w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        v.row("th_head", ui.Box { w: .Fill, h: .Hug, align: .End, gap: 10.0 }) { mut v =>
+            sidebar_toggle(mut v, s, t)
+            v.col("th_titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("th_title", "Themes", title_st)
+                v.text("th_sub", "${theme_total(s)} themes  ·  Blood, Curated, Omarchy, Pulled", sub_st)
+            }
+            button_icon(mut v, "th_done", "Done", "check", .Outline, t, .CloseThemes)
+        }
+        let subtab_labels = ["Themes", "Wallpaper"]
+        segmented(mut v, "th_subtabs", subtab_labels, s.themes_subtab, 196.0, t, |i| .SetThemesSubtab(i))
+        tip_on(mut v, "Switch between choosing a theme and choosing its wallpaper/background")
+        if s.themes_subtab == 0u64 {
+            let tab_names = ["Blood", "Curated", "Omarchy", "Pulled (${s.pulled.len()})"]
+            tab_bar(mut v, "th_tabs", tab_names, s.theme_tab, t, |i| .SetThemeTab(i))
+            let page_key = "th_page_${s.theme_tab}"
+            v.scroll(page_key, ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+                match s.theme_tab {
+                    0 => {
+                        for i in 0..THEME_DEFAULT_COUNT {
+                            theme_row(mut v, i, s, s.theme == i, t)
+                        }
+                        v.text_box("tab_hint", "The player's own Blood Dark, Blood Dark Red and Blood Light palettes; first launch picks one from the macOS appearance. Wallpaper and background choices live in the Wallpaper tab.", .Fill, .Hug, hint_st)
+                    }
+                    1 => {
+                        for i in THEME_CURATED_START..(THEME_CURATED_START + THEME_CURATED_COUNT) {
+                            theme_row(mut v, i, s, s.theme == i, t)
+                        }
+                    }
+                    2 => {
+                        for i in THEME_OMARCHY_START..(THEME_OMARCHY_START + THEME_OMARCHY_COUNT) {
+                            theme_row(mut v, i, s, s.theme == i, t)
+                        }
+                    }
+                    _ => {
+                        let field_st = v.style(ui.Style {
+                            bg: .Some(if bg_visible(s) { t.bg.with_alpha(alpha_cap(blend_center(s) + 0.14)) } else { t.bg })
+                            border_w: 1.0
+                            border: .Some(t.input)
+                            radius: 8.0
+                            pad: ui.Insets.xy(10.0, 0.0)
+                        })
+                        v.row("pull_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: field_st }
+                            v.field("pull_query", "Theme slug or URL from themes.omarchy.org", s.pull_query, spec, |move text| .PullQuery(move text))
+                            if s.pull_dir.len() > 0 {
+                                spinner(mut v, "pull_sp", 18.0, t.accent)
+                            } else {
+                                button_icon(mut v, "pull_go", "Pull", "download", .Secondary, t, .PullTheme)
+                                tip_on(mut v, "Pull this theme's palette and backgrounds from themes.omarchy.org")
+                            }
+                        }
+                        if s.pull_status.len() > 0 {
+                            v.text_box("pull_status", s.pull_status, .Fill, .Hug, hint_st)
+                        }
+                        if s.pulled.len() == 0 {
+                            v.col("pulled_empty", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, top: 16.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                                icon(mut v, "pe_ic", "download", 30.0, t.muted)
+                                v.text("pe_t", "No pulled themes yet.", v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(t.text) }))
+                                v.text_box("pe_h", "Paste a theme slug or URL from themes.omarchy.org above and press Pull. The theme's palette and every background image in its repo arrive here.", .Fill, .Hug, hint_st)
+                            }
+                        } else {
+                            for k in 0..s.pulled.len() {
+                                let i = THEME_COUNT + k
+                                theme_row(mut v, i, s, s.theme == i, t)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Wallpaper tab: everything about opacity, colour adaptation and background choice.
+            v.row("wall_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.text_box("wall_for", "Wallpaper for ${label_of(s, s.theme)}", .Fill, .Hug, grp_st)
+                badge(mut v, "wall_src", if s.no_bg { "No background" } else if s.use_user_bg.len() > 0 { "Your background" } else if s.use_builtin_bg.len() > 0 { "Default background" } else { "Omarchy theme" }, t.card, t.muted, t.border)
+            }
+            if s.pull_status.len() > 0 {
+                v.text_box("wall_status", s.pull_status, .Fill, .Hug, hint_st)
+            }
+            v.scroll("wall_page", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                v.row("th_blend", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("blend_l", "Opacity", lbl_st)
+                    slider(mut v, "bg_op", "Wallpaper opacity", s.bg_opacity,
+                        ui.kit.SliderSpec { min: 0.0, max: 1.0, width: 200.0 }, t, |f| .SetBgOpacity(f))
+                    v.text("blend_v", "${(s.bg_opacity * 100.0).to_u64()}%", lbl_st)
+                    v.space()
+                    checkbox(mut v, "adapt_bg", "Adapt to theme", s.adapt_bg, t, .ToggleAdaptBg)
+                }
+                let bg_panel_st = v.style(ui.Style {
+                    bg: .Some(if bg_visible(s) { t.bg.with_alpha(alpha_cap(blend_center(s) + 0.14)) } else { t.panel.with_alpha(0.55) })
+                    border_w: 1.0
+                    border: .Some(t.border)
+                    radius: 8.0
+                    pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 }
+                })
+                v.col("bg_panel", ui.Box { style: bg_panel_st, w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.row("bg_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("bg_l", "Backgrounds", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text) }))
+                        v.space()
+                        button_icon(mut v, "bg_up", "Upload", "image", .Outline, t, .UploadBackground)
+                        tip_on(mut v, "Upload background image(s) from your Mac")
+                    }
+                    bg_option_row(mut v, "bg_no", "No background", s.no_bg, t, .SelectNoBg)
+                    let theme_bg_on = using_theme_bg(s)
+                    v.label_styled("Omarchy theme", sec_st)
+                    if s.theme >= THEME_COUNT {
+                        let k = s.theme - THEME_COUNT
+                        if k < s.pulled.len() {
+                            if s.pulled[k].backgrounds.len() == 0 {
+                                v.text_box("bg_none_t", "This pulled theme has no background images.", .Fill, .Hug, hint_st)
+                            }
+                            for j in 0..s.pulled[k].backgrounds.len() {
+                                bg_option_row(mut v, "tb$j", s.pulled[k].backgrounds[j].clone(),
+                                    theme_bg_on && s.pulled[k].bg == j, t, .SelectThemeBg(j))
+                            }
+                        }
+                    } else if theme_wallpaper_slug(s.theme).len() > 0 && s.theme >= THEME_OMARCHY_START && s.theme < THEME_OMARCHY_START + THEME_OMARCHY_COUNT {
+                        let ix = s.theme - THEME_OMARCHY_START
+                        if ix < s.builtin_bgs.len() && s.builtin_bgs[ix].stems.len() > 0 {
+                            for j in 0..s.builtin_bgs[ix].stems.len() {
+                                bg_option_row(mut v, "tb$j", s.builtin_bgs[ix].stems[j].clone(),
+                                    theme_bg_on && s.builtin_bgs[ix].sel == j, t, .SelectThemeBg(j))
+                            }
+                        } else {
+                            v.text_box("bg_none_t", "This palette carries no Omarchy background image.", .Fill, .Hug, hint_st)
+                        }
+                    } else {
+                        v.text_box("bg_none_t", "This palette carries no Omarchy background image. Pick a default or upload your own below.", .Fill, .Hug, hint_st)
+                    }
+                    v.label_styled("Default backgrounds", sec_st)
+                    for j in 0..5u64 {
+                        bg_option_row(mut v, "db$j", DEFAULT_BG_LABELS[j],
+                            !s.no_bg && s.use_builtin_bg == DEFAULT_BGS[j], t, .SelectBuiltinBg(j))
+                    }
+                    v.label_styled("Your backgrounds", sec_st)
+                    if s.user_bgs.len() > 0 {
+                        for j in 0..s.user_bgs.len() {
+                            bg_user_row(mut v, "ub$j", bg_friendly_label(s.user_bgs[j], j),
+                                !s.no_bg && s.use_user_bg == s.user_bgs[j], t, .SelectUserBg(j), .DeleteUserBg(j))
+                        }
+                    } else {
+                        v.text_box("ub_none", "Uploaded images appear here (saved in Application Support). PNG or JPG, downscaled to 1280 px.", .Fill, .Hug, hint_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+/// Last path component (after the final `/`).
+priv fn path_leaf(path: str) -> str {
+    let at = 0u64
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 { at = i + 1 }
+    }
+    path[at..].clone()
+}
+
+/// Parent part of a path, without the trailing `/leaf`.
+priv fn path_parent(path: str) -> str {
+    let at = 0u64
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 { at = i }
+    }
+    if at == 0u64 { return "" }
+    path[0..at].clone()
+}
+
+/// Label/value row used by the Settings cards.
+priv fn kv_row(mut v: ui.View<Msg>, key: str, label: str, value: str, t: AppTheme) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        v.text_box("l", label, .Fill, .Hug, v.style(ui.Style {
+            font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Left),
+            color: .Some(t.muted),
+            text_trim: .Cap,
+        }))
+        v.text("v", value, v.style(ui.Style {
+            font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Right),
+            color: .Some(t.text),
+            text_trim: .Cap,
+        }))
+    }
+}
+
+/// Clickable external-link row for the About view.
+priv fn link_row(mut v: ui.View<Msg>, key: str, label: str, detail: str, t: AppTheme, move url: str) {
+    let st = v.style(ui.Style {
+        bg: .Some(t.bg.with_alpha(0.0))
+        hover_bg: .Some(t.hover)
+        radius: 6.0
+        pad: ui.Insets.xy(6.0, 4.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+        v.on_click(.OpenUrl(move url))
+        v.describe_click_label(label)
+        icon(mut v, "ic", "external-link", 14.0, t.accent)
+        v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            v.text("l", label, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(t.text) }))
+            if detail.len() > 0 {
+                v.text("d", detail, v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) }))
+            }
+        }
+        icon(mut v, "go", "chevron-right", 12.0, t.faint)
+    }
+}
+
+/// Non-clickable tech row for the About view.
+priv fn info_row(mut v: ui.View<Msg>, key: str, label: str, detail: str, t: AppTheme) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+        icon(mut v, "ic", "info", 13.0, t.muted)
+        v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            v.text("l", label, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(t.text) }))
+            if detail.len() > 0 {
+                v.text("d", detail, v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) }))
+            }
+        }
+    }
+}
+
+priv fn panel_style(mut v: ui.View<Msg>, t: AppTheme, translucent: bool, center_alpha: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(if translucent { t.bg.with_alpha(alpha_cap(center_alpha + 0.10)) } else { t.panel.with_alpha(0.55) })
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 10.0
+        pad: ui.Insets.all(12.0)
+    })
+}
+
+/// Settings view: library counts, scanned folders, storage sizes and DB paths.
+priv fn draw_settings(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
+    let title_st = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let head_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let center_bg = if bg_visible(s) { t.bg.with_alpha(blend_center(s)) } else { t.bg }
+    let center_st = v.style(ui.Style { bg: .Some(center_bg), pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 12.0 } })
+    let tr = bg_visible(s)
+    let ca = blend_center(s)
+    v.col("settings", ui.Box { style: center_st, w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        v.row("set_head", ui.Box { w: .Fill, h: .Hug, align: .End, gap: 10.0 }) { mut v =>
+            sidebar_toggle(mut v, s, t)
+            v.col("set_titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("set_title", "Settings", title_st)
+                v.text("set_sub", "Library, scanned folders and local storage on this Mac", sub_st)
+            }
+            button_icon(mut v, "set_done", "Done", "check", .Outline, t, .ClosePanel)
+        }
+        v.scroll("set_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            let card = panel_style(mut v, t, tr, ca)
+            v.col("set_library", ui.Box { style: card, w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                v.text("lib_h", "Library", head_st)
+                kv_row(mut v, "lib_tracks", "Tracks in library", "${s.tracks.len()}", t)
+                kv_row(mut v, "lib_folders", "Scanned folders", "${s.stats_folders.len()}", t)
+                kv_row(mut v, "lib_playlists", "Playlists", "${s.playlists.len()}", t)
+                kv_row(mut v, "lib_lyrics", "Lyrics cached", "${s.stats_lyric_count}", t)
+                kv_row(mut v, "lib_themes", "Themes", "${THEME_COUNT} built-in  ·  ${s.pulled.len()} pulled", t)
+            }
+            let card2 = panel_style(mut v, t, tr, ca)
+            v.col("set_folders", ui.Box { style: card2, w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                v.row("fold_h", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text_box("fold_t", "Scanned folders", .Fill, .Hug, head_st)
+                    if s.folder.len() > 0 {
+                        button_sized(mut v, "fold_rescan", "Rescan folder", .Outline, .Sm, t, .RescanFolder)
+                        tip_on(mut v, "Scan the current folder and its subfolders again")
+                    }
+                }
+                if s.stats_folders.len() == 0 {
+                    v.text_box("fold_none", "No folders scanned yet. Use Open folder in the sidebar; subfolders are scanned recursively.", .Fill, .Hug, hint_st)
+                }
+                for i in 0..s.stats_folders.len() {
+                    let f = s.stats_folders[i]
+                    v.row("fold_$i", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        icon(mut v, "ic", "folder-open", 14.0, t.muted)
+                        v.col("path", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                            v.text_box("leaf", clip_str(path_leaf(f.folder.clone()), 34), .Fill, .Hug, v.style(ui.Style {
+                                font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Left),
+                                color: .Some(t.text),
+                                text_trim: .Cap,
+                            }))
+                            let parent = path_parent(f.folder.clone())
+                            if parent.len() > 0 {
+                                v.text_box("parent", clip_str(parent, 44), .Fill, .Hug, v.style(ui.Style {
+                                    font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Left),
+                                    color: .Some(t.muted),
+                                    text_trim: .Cap,
+                                }))
+                            }
+                        })
+                        v.text("c", "${f.count} track${if f.count == 1 { "" } else { "s" }}", v.style(ui.Style {
+                            font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Right),
+                            color: .Some(t.muted),
+                            text_trim: .Cap,
+                        }))
+                    }
+                }
+            }
+            let card0 = panel_style(mut v, t, tr, ca)
+            v.col("set_stats", ui.Box { style: card0, w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                v.text("stats_h", "Listening stats", head_st)
+                kv_row(mut v, "stats_plays", "Total plays", "${s.stats_total_plays}", t)
+                kv_row(mut v, "stats_time", "Listening time", fmt_duration(s.stats_total_ms), t)
+                kv_row(mut v, "stats_uniq", "Unique tracks played", "${s.stats_plays.len()}", t)
+                if s.stats_plays.len() > 0 {
+                    v.label_styled("Most played", v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(t.muted) }))
+                    for i in 0..std.num.min(5u64, s.stats_plays.len()) {
+                        let p = s.stats_plays[i]
+                        v.row("mp_$i", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                                v.text_box("title", clip_str(p.title.clone(), 36), .Fill, .Hug, v.style(ui.Style {
+                                    font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Left),
+                                    color: .Some(t.text),
+                                    text_trim: .Cap,
+                                }))
+                                if p.artist.len() > 0 {
+                                    v.text_box("artist", clip_str(p.artist.clone(), 36), .Fill, .Hug, v.style(ui.Style {
+                                        font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Left),
+                                        color: .Some(t.muted),
+                                        text_trim: .Cap,
+                                    }))
+                                }
+                            })
+                            v.text("n", "${p.plays} play${if p.plays == 1 { "" } else { "s" }}", v.style(ui.Style {
+                                font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Right),
+                                color: .Some(t.muted),
+                                text_trim: .Cap,
+                            }))
+                        }
+                    }
+                }
+                if s.stats_top_artists.len() > 0 {
+                    v.label_styled("Top artists", v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(t.muted) }))
+                    for i in 0..s.stats_top_artists.len() {
+                        let a = s.stats_top_artists[i]
+                        v.row("ta_$i", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            v.text_box("n", clip_str(a.name.clone(), 30), .Fill, .Hug, v.style(ui.Style {
+                                font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Left),
+                                color: .Some(t.text),
+                                text_trim: .Cap,
+                            }))
+                            v.text("c", "${a.count} play${if a.count == 1 { "" } else { "s" }}", v.style(ui.Style {
+                                font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Right),
+                                color: .Some(t.muted),
+                                text_trim: .Cap,
+                            }))
+                        }
+                    }
+                }
+                if s.stats_total_plays == 0 {
+                    v.text_box("stats_none", "Play a song to start tracking plays and listening time.", .Fill, .Hug, hint_st)
+                }
+            }
+            let card3 = panel_style(mut v, t, tr, ca)
+            v.col("set_storage", ui.Box { style: card3, w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                v.text("stor_h", "Storage", head_st)
+                kv_row(mut v, "stor_lib", "Library database", fmt_bytes(s.stats_lib_bytes), t)
+                v.text_box("stor_lib_p", s.stats_lib_path.clone(), .Fill, .Hug, hint_st)
+                kv_row(mut v, "stor_lyr", "Lyrics cache", fmt_bytes(s.stats_lyrics_bytes), t)
+                v.text_box("stor_lyr_p", s.stats_lyrics_path.clone(), .Fill, .Hug, hint_st)
+                kv_row(mut v, "stor_data", "App data total", fmt_bytes(s.stats_data_bytes), t)
+                v.text_box("stor_data_p", s.stats_data_path.clone(), .Fill, .Hug, hint_st)
+                kv_row(mut v, "stor_bgs", "Backgrounds", "${s.user_bgs.len()} uploaded  ·  5 default", t)
+                kv_row(mut v, "stor_pulled", "Pulled themes", "${s.pulled.len()}", t)
+            }
+        }
+    }
+}
+
+/// About view: maker, source repository and the tech stack with links.
+priv fn draw_about(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
+    let title_st = v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let head_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let center_bg = if bg_visible(s) { t.bg.with_alpha(blend_center(s)) } else { t.bg }
+    let center_st = v.style(ui.Style { bg: .Some(center_bg), pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 12.0 } })
+    let tr = bg_visible(s)
+    let ca = blend_center(s)
+    v.col("about", ui.Box { style: center_st, w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        v.row("about_head", ui.Box { w: .Fill, h: .Hug, align: .End, gap: 10.0 }) { mut v =>
+            sidebar_toggle(mut v, s, t)
+            v.col("about_titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("about_title", "About", v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(t.text) }))
+                v.text("about_sub", "So7o Music  ·  version 0.1.0  ·  local edition", sub_st)
+            }
+            button_icon(mut v, "about_done", "Done", "check", .Outline, t, .ClosePanel)
+        }
+        v.scroll("about_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            let card0 = panel_style(mut v, t, tr, ca)
+            v.col("about_brand", ui.Box { style: card0, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.row("brand_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                    icon(mut v, "logo", "music-2", 40.0, t.accent)
+                    v.col("brand_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.text("name", "So7o Music", title_st)
+                        v.text("tag", "A purely local music player for macOS", sub_st)
+                    }
+                }
+                v.text_box("about_desc", "Plays a folder of mp3 / flac / m4a / wav files, scans every subfolder into a local SQLite library, keeps saved playlists, transcribes synced lyrics locally with whisper.cpp, and lets you edit them. No accounts, no locker, no streaming.", .Fill, .Hug, body_st)
+            }
+            let card1 = panel_style(mut v, t, tr, ca)
+            v.col("about_links", ui.Box { style: card1, w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.text("links_h", "Maker, source & themes", head_st)
+                link_row(mut v, "lnk_maker", "jan.so7o.dev", "Made by Jan So7o", t, "https://jan.so7o.dev")
+                link_row(mut v, "lnk_repo", "github.com/jan5o7o/so7o-music-player", "Public source & releases", t, "https://github.com/jan5o7o/so7o-music-player")
+                link_row(mut v, "lnk_omarchy_themes", "themes.omarchy.org", "Omarchy Theme Marketplace — pull themes and backgrounds", t, "https://themes.omarchy.org/")
+                link_row(mut v, "lnk_watchtower", "hc-watchtower.so7o.app", "hc-watchtower — theme palettes and gallery", t, "https://hc-watchtower.so7o.app/")
+            }
+            let card2 = panel_style(mut v, t, tr, ca)
+            v.col("about_tech", ui.Box { style: card2, w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.text("tech_h", "Tech & libraries", head_st)
+                link_row(mut v, "tech_blood", "Blood 0.0.25", "Language, std and native ui.app window runtime  ·  blood-lang.org", t, "https://blood-lang.org")
+                info_row(mut v, "tech_av", "AVFoundation", "Audio playback through a small Objective-C shim", t)
+                info_row(mut v, "tech_stt", "whisper.cpp + afconvert", "Bundled whisper-cli + ggml model; macOS afconvert decodes audio", t)
+                info_row(mut v, "tech_db", "SQLite", "Library index and lyrics cache (pure-Blood bsqlite)", t)
+                link_row(mut v, "tech_lucide", "Lucide", "Stroke icon set (ISC)  ·  lucide.dev", t, "https://lucide.dev")
+                link_row(mut v, "tech_ui", "BloodUI", "Component vocabulary and tokens  ·  blood-ui.com", t, "https://blood-ui.com")
+                info_row(mut v, "tech_themes", "hc-watchtower", "Theme palettes and Omarchy wallpapers", t)
+            }
+        }
+    }
+}
+
+priv fn draw_center(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
+    if s.settings_open {
+        draw_settings(mut v, s, t)
+        return
+    }
+    if s.about_open {
+        draw_about(mut v, s, t)
+        return
+    }
+    if s.themes_open {
+        draw_themes(mut v, s, t)
+        return
+    }
+    let body_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let center_bg = if bg_visible(s) { t.bg.with_alpha(blend_center(s)) } else { t.bg }
+    let center_st = v.style(ui.Style { bg: .Some(center_bg), pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 12.0 } })
+    v.col("center", ui.Box { style: center_st, w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        // View title (or back crumb) + primary action.
+        let view_title: str = if s.playlist_open {
+            if s.playlist_sel < s.playlists.len() { s.playlists[s.playlist_sel].name.clone() } else { "Playlist" }
+        } else if s.nav == 0 { "Songs" }
+        else if s.nav == 3 { "Recent" }
+        else if s.nav == 1 { if s.drill_kind != 0 { s.drill_key.clone() } else { "Albums" } }
+        else if s.drill_kind != 0 { s.drill_key.clone() } else { "Artists" }
+        let range_start = std.num.min(s.list_top, s.visible.len())
+        let range_end = std.num.min(range_start + TRACK_WINDOW_ROWS, s.visible.len())
+        let shown_txt: str = if s.visible.len() > 0 { "${range_start + 1}-${range_end}" } else { "0" }
+        let count_line: str = if (s.nav == 1 || s.nav == 2) && !s.playlist_open && s.drill_kind == 0 {
+            "${s.groups.len()} collection${if s.groups.len() == 1 { "" } else { "s" }}"
+        } else if s.nav == 3 && !s.playlist_open {
+            "${s.visible.len()} tracks, newest first  ·  showing $shown_txt"
+        } else {
+            "${s.visible.len()} of ${s.tracks.len()} tracks  ·  showing $shown_txt"
+        }
+        v.row("head", ui.Box { align: .End, gap: 10.0, h: .Hug }) { mut v =>
+            sidebar_toggle(mut v, s, t)
+            if can_go_back(s) {
+                button_icon(mut v, "back", "Back", "chevron-left", .Outline, t, .Back)
+                tip_on(mut v, "Back to the previous list")
+            }
+            v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text_box("vtitle", clip_str(view_title, 44), .Fill, .Hug, title_st)
+                v.text("vcount", count_line, sub_st)
+            }
+            if s.playlist_open {
+                icon_button(mut v, "pl_del", "trash-2", "Delete playlist", .Ghost, t, .DeletePlaylist)
+                tip_on(mut v, "Delete this playlist")
+            }
+            if s.visible.len() > 0 {
+                button_icon(mut v, "play_all", "Play all", "play", .Secondary, t, .PlayAll)
+                tip_on(mut v, "Play all songs in this list")
+            }
+        }
+        // Search + sort.
+        let field_st = v.style(ui.Style {
+            bg: .Some(if bg_visible(s) { t.bg.with_alpha(alpha_cap(blend_center(s) + 0.14)) } else { t.bg })
+            border_w: 1.0
+            border: .Some(t.input)
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 0.0)
+        })
+        v.row("tools", ui.Box { align: .Center, gap: 8.0, h: .Hug }) { mut v =>
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: field_st }
+            v.field("search", "Search library", s.query, spec, |move text| .Search(move text))
+            let sort_recent = !s.playlist_open && s.nav == 3
+            let sort_album = !s.playlist_open && s.nav == 1 && s.drill_kind != 0
+            let cur_sort = current_sort_kind(s)
+            let cur_asc = current_asc(s)
+            let sort_labels: Vec<str> = []
+            let sort_kinds: Vec<u64> = []
+            if sort_recent { sort_labels.push("Recent"); sort_kinds.push(3u64) }
+            if sort_album { sort_labels.push("Album"); sort_kinds.push(4u64) }
+            sort_labels.push("Title"); sort_kinds.push(0u64)
+            sort_labels.push("Plays"); sort_kinds.push(1u64)
+            sort_labels.push("Loved"); sort_kinds.push(2u64)
+            let sort_choice: u64 = 0
+            for si in 0..sort_kinds.len() {
+                if sort_kinds[si] == cur_sort { sort_choice = si }
+            }
+            let sort_w: f32 = if sort_kinds.len() >= 4u64 { 236.0 } else { 176.0 }
+            segmented(mut v, "sort", sort_labels.view_of(), sort_choice, sort_w, t, |i| .SortBy(sort_kinds[i]))
+            tip_on(mut v, "Sort the list")
+            button_sized(mut v, "asc", if cur_asc { "Asc" } else { "Desc" }, .Outline, .Sm, t, .ToggleAsc)
+            tip_on(mut v, if cur_asc { "Sort ascending — click for descending" } else { "Sort descending — click for ascending" })
+            icon_button(mut v, "shuffle", "shuffle", if s.shuffle { "Shuffle on" } else { "Shuffle off" }, if s.shuffle { .Secondary } else { .Outline }, t, .ToggleShuffle)
+            tip_on(mut v, if s.shuffle { "Shuffle is on" } else { "Shuffle is off" })
+        }
+        // Add-to-playlist dropdown: handles any number of playlists in a scrollable menu.
+        if s.add_track is .Some(ti) {
+            let label = if ti < s.tracks.len() { s.tracks[ti].title.clone() } else { "" }
+            let bar_st = v.style(ui.Style {
+                bg: .Some(t.accent_soft)
+                border_w: 1.0
+                border: .Some(t.border)
+                radius: 8.0
+                pad: ui.Insets.xy(10.0, 6.0)
+            })
+            v.row("add_bar", ui.Box { style: bar_st, w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.text_box("add_l", clip_str("Add \"$label\" to:", 46), .Fill, .Hug, v.style(ui.Style {
+                    font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center),
+                    color: .Some(t.text),
+                    text_trim: .Cap,
+                }))
+                if s.playlists.len() == 0 {
+                    v.text("add_none", "No playlists yet — create one in the sidebar.", body_st)
+                } else {
+                    let cur_path = if ti < s.tracks.len() { local_path(s.tracks[ti]) } else { "" }
+                    let sel_count: u64 = 0
+                    for pi in 0..s.playlists.len() {
+                        if playlist_has(s.playlists[pi], cur_path) { sel_count += 1 }
+                    }
+                    let dd_lbl = if sel_count > 0 { "${sel_count} selected" } else { "Choose playlists" }
+                    let dd_st = v.style(ui.Style {
+                        bg: .Some(t.bg)
+                        hover_bg: .Some(t.hover)
+                        pressed_bg: .Some(t.selected)
+                        border_w: 1.0
+                        border: .Some(t.input)
+                        radius: 7.0
+                        pad: ui.Insets.xy(10.0, 0.0)
+                    })
+                    v.row("add_dd", ui.Box { style: dd_st, w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, gap: 6.0 }) { mut v =>
+                        v.on_click(.AddToToggle)
+                        v.describe_click_label("Choose playlists")
+                        v.text("dd_t", dd_lbl, v.style(ui.Style {
+                            font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center),
+                            color: .Some(t.text),
+                            text_trim: .Cap,
+                        }))
+                        icon(mut v, "dd_i", "chevron-down", 14.0, t.muted)
+                    }
+                    tip_on(mut v, "Open the playlist picker (multi-select)")
+                }
+                icon_button(mut v, "add_x", "x", "Close", .Ghost, t, .AddToClose)
+                tip_on(mut v, "Close the add-to-playlist picker")
+            }
+            if s.add_open && s.playlists.len() > 0 {
+                let menu_st = v.style(ui.Style {
+                    bg: .Some(t.panel)
+                    border_w: 1.0
+                    border: .Some(t.border)
+                    radius: 8.0
+                    pad: ui.Insets.all(4.0)
+                    shadow_blur: 16.0
+                    shadow_dy: 6.0
+                    shadow_alpha: 0.25
+                })
+                v.col("add_menu", ui.Box { style: menu_st, w: .Fill, h: .Fixed { pt: 190.0 } }) { mut v =>
+                    v.scroll("add_menu_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+                        let cur_path = if ti < s.tracks.len() { local_path(s.tracks[ti]) } else { "" }
+                        v.text_box("add_menu_hint", "Click playlists to add this song to several at once.", .Fill, .Hug, v.style(ui.Style {
+                            font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Left),
+                            color: .Some(t.muted),
+                            text_trim: .Cap,
+                        }))
+                        for pi in 0..s.playlists.len() {
+                            let pl = s.playlists[pi]
+                            let has = playlist_has(pl, cur_path)
+                            let row_st = v.style(ui.Style {
+                                bg: .Some(if has { t.accent_soft } else { t.panel.with_alpha(0.0) })
+                                hover_bg: .Some(if has { t.accent_soft } else { t.hover })
+                                pressed_bg: .Some(t.selected)
+                                radius: 6.0
+                                pad: ui.Insets.xy(8.0, 0.0)
+                            })
+                            v.row("add_p$pi", ui.Box { style: row_st, w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                                v.on_click(.AddToPick(pi))
+                                v.describe_click_label("Toggle ${pl.name}")
+                                if has { v.describe(ui.CHECKED, "") }
+                                let cb_st = v.style(ui.Style {
+                                    bg: .Some(if has { t.accent } else { t.bg.with_alpha(0.0) })
+                                    border_w: 1.0
+                                    border: .Some(if has { t.accent } else { t.border })
+                                    radius: 4.0
+                                })
+                                v.col("cb", ui.Box { style: cb_st, w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center }) { mut v =>
+                                    if has { icon(mut v, "ck", "check", 11.0, t.accent_fg) }
+                                }
+                                v.text_box("n", clip_str(pl.name.clone(), 34), .Fill, .Hug, v.style(ui.Style {
+                                    font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Left),
+                                    color: .Some(if has { t.accent } else { t.text }),
+                                    text_trim: .Cap,
+                                }))
+                                v.text("c", "${pl.paths.len()}", v.style(ui.Style {
+                                    font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center),
+                                    color: .Some(t.faint),
+                                    text_trim: .Cap,
+                                }))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Track list or collections. Flat track lists use a sliced custom scroll so the
+        // list can auto-scroll to the playing row and respond to wheel input.
+        let show_groups = !s.playlist_open && (s.nav == 1 || s.nav == 2) && s.drill_kind == 0
+        let in_pl = s.playlist_open
+        let recent_view = !s.playlist_open && s.nav == 3
+        let clip_st = v.style(ui.Style { clip_children: true })
+        if show_groups {
+            v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+                if s.groups.len() == 0 {
+                    v.text("empty_groups", "No collections match the search.", body_st)
+                }
+                for gi in 0..s.groups.len() {
+                    let g = s.groups[gi]
+                    group_row(mut v, "g$gi", if s.nav == 1 { "disc-3" } else { "users" }, g.key.clone(), g.count, t)
+                }
+            }
+        } else {
+            v.col("list_wrap", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+                let hdr_st = v.style(ui.Style {
+                    font: ui.Font.aligned(10.5, ui.FACE_SEMIBOLD, .Left),
+                    color: .Some(t.muted),
+                    text_trim: .Cap,
+                })
+                let hdr_btn_st = v.style(ui.Style {
+                    hover_bg: .Some(t.hover), radius: 4.0, pad: ui.Insets.xy(4.0, 1.0)
+                })
+                v.row("list_cols_hdr", ui.Box {
+                    w: .Fill, h: .Fixed { pt: 20.0 }, align: .Center, gap: 6.0,
+                    pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 2.0 }
+                }) { mut v =>
+                    v.col("h_lead", ui.Box { w: .Fixed { pt: 28.0 }, h: .Hug }, |mut _v| {})
+                    v.col("h_title", ui.Box { style: hdr_btn_st, w: .Fill, h: .Hug, align: .Start }, |mut v| {
+                        v.on_click(.SortBy(0u64))
+                        v.describe_click_label("Sort by title")
+                        v.text_box("t", "Title", .Fill, .Hug, hdr_st)
+                    })
+                    tip_on(mut v, "Sort by title")
+                    v.col("h_plays", ui.Box { style: hdr_btn_st, w: .Fixed { pt: 44.0 }, h: .Hug, align: .End }, |mut v| {
+                        v.on_click(.SortBy(1u64))
+                        v.describe_click_label("Sort by plays")
+                        v.text("t", "Plays", v.style(ui.Style {
+                            font: ui.Font.aligned(10.5, ui.FACE_SEMIBOLD, .Right),
+                            color: .Some(t.muted),
+                            text_trim: .Cap,
+                        }))
+                    })
+                    tip_on(mut v, "Sort by number of plays")
+                    v.col("h_loved", ui.Box { style: hdr_btn_st, w: .Fixed { pt: 38.0 }, h: .Hug, align: .Center }, |mut v| {
+                        v.on_click(.SortBy(2u64))
+                        v.describe_click_label("Sort by loved")
+                        v.text("t", "Loved", v.style(ui.Style {
+                            font: ui.Font.aligned(10.5, ui.FACE_SEMIBOLD, .Center),
+                            color: .Some(t.muted),
+                            text_trim: .Cap,
+                        }))
+                    })
+                    tip_on(mut v, "Sort by Loved")
+                    v.col("h_mark", ui.Box { w: .Fixed { pt: 16.0 }, h: .Hug }, |mut _v| {})
+                    v.col("h_act", ui.Box { w: .Fixed { pt: 24.0 }, h: .Hug }, |mut _v| {})
+                }
+                v.col("list", ui.Box { style: clip_st, w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+                    if s.visible.len() == 0 {
+                        let empty_txt: str = if s.tracks.len() == 0 {
+                            if s.folder.len() == 0 { "No music yet. Choose a folder of mp3/flac files to begin." } else { "No audio files in that folder." }
+                        } else if recent_view {
+                            "No tracks were added recently yet."
+                        } else if s.playlist_open && s.playlists.len() > 0 && s.query.trim().len() == 0 {
+                            "This playlist is empty. Add songs from Songs with the + button."
+                        } else {
+                            "No tracks match the search."
+                        }
+                        v.col("empty", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets { left: 0.0, top: 40.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            if s.tracks.len() == 0 {
+                                icon(mut v, "empty_ic", "folder-open", 36.0, t.faint)
+                            }
+                            v.text("empty_t", empty_txt, body_st)
+                            if s.tracks.len() == 0 {
+                                button_icon(mut v, "empty_open", "Open folder", "folder-open", .Primary, t, .OpenFolder)
+                            }
+                        }
+                    }
+                    let total = s.visible.len()
+                    let start = std.num.min(s.list_top, total)
+                    let end = std.num.min(start + TRACK_ROWS_RENDER, total)
+                    for pos in start..end {
+                        if recent_view && pos < s.recent_heads.len() && s.recent_heads[pos].len() > 0 {
+                            let hd = s.recent_heads[pos]
+                            v.row("recent_h$pos", ui.Box {
+                                w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 8.0,
+                                pad: ui.Insets { left: 6.0, top: 6.0, right: 0.0, bottom: 0.0 }
+                            }) { mut v =>
+                                v.text("hd", hd, v.style(ui.Style {
+                                    font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Left),
+                                    color: .Some(t.muted),
+                                    text_trim: .Cap,
+                                }))
+                            }
+                        }
+                        let i = s.visible[pos]
+                        if i >= s.tracks.len() { continue }
+                        let tr = s.tracks[i]
+                        let is_cur = match s.current { .Some(c) => c == i, .None => false }
+                        let is_playing = is_cur && s.playing
+                        let path = local_path(tr)
+                        let transcribing = is_cur && s.stt_dir.len() > 0 && s.stt_key == path
+                        let has_lyr = is_ready(s, path)
+                        let sub_parts = if recent_view {
+                            if tr.artist.len() > 0 && tr.album.len() > 0 { "${tr.artist}  ·  ${tr.album}" }
+                            else if tr.artist.len() > 0 { tr.artist.clone() }
+                            else { tr.album.clone() }
+                        } else if tr.artist.len() > 0 && tr.album.len() > 0 { "${tr.artist}  ·  ${tr.album}" }
+                            else if tr.artist.len() > 0 { tr.artist.clone() }
+                            else if tr.album.len() > 0 { tr.album.clone() }
+                            else { "" }
+                        track_row(mut v, "tr$pos", pos, tr.title.clone(), sub_parts, is_cur, is_playing, transcribing, has_lyr, in_pl, plays_of(s, path), is_loved(s, path), i, s, t)
+                    }
+                }
+                v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+                    match ev.kind {
+                        .Wheel { dy, .. } => {
+                            if dy > 0.0 { .Send(.ListWheel(1.0)) }
+                            else if dy < 0.0 { .Send(.ListWheel(-1.0)) }
+                            else { .Pass }
+                        }
+                        _ => .Pass
+                    }
+                })
+            })
+        }
+        if s.status.len() > 0 {
+            v.text_box("status", s.status, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.faint) }))
+        }
+    }
+}
+
+priv fn draw_now_playing(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
+    let cur_i = match s.current { .Some(i) => if i < s.tracks.len() { i } else { return }, .None => return }
+    let tr = s.tracks[cur_i]
+    let title_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let time_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.faint) })
+    // Album art placeholder: tinted tile with the album/artist/title initial (no cover extraction yet).
+    let art_st = v.style(ui.Style {
+        bg: .Some(t.card)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 12.0
+    })
+    let art_src = if tr.album.len() > 0 { tr.album } else if tr.artist.len() > 0 { tr.artist } else { tr.title }
+    let initial = upper_first(art_src)
+    v.row("np", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+        v.col("art", ui.Box { style: art_st, w: .Fixed { pt: 76.0 }, h: .Fixed { pt: 76.0 }, align: .Center, justify: .Center }) { mut v =>
+            v.text("art_initial", initial, v.style(ui.Style {
+                font: ui.Font.aligned(30.0, ui.FACE_SEMIBOLD, .Center),
+                color: .Some(t.accent),
+                text_trim: .Cap,
+            }))
+        }
+        v.col("np_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text_box("np_title", clip_str(tr.title, 44), .Fill, .Hug, title_st)
+            if tr.artist.len() > 0 {
+                let lnk_st = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 4.0, pad: ui.Insets.xy(4.0, 1.0) })
+                v.row("np_artist_btn", ui.Box { style: lnk_st, w: .Hug, h: .Hug, align: .Center, gap: 2.0 }, |mut v| {
+                    v.on_click(.OpenArtist(tr.artist.clone()))
+                    v.describe_click_label("Show songs by ${tr.artist}")
+                    v.text_box("np_artist", clip_str(tr.artist, 32), .Hug, .Hug, sub_st)
+                    icon(mut v, "go", "chevron-right", 11.0, t.muted)
+                })
+                tip_on(mut v, "Show all songs by ${tr.artist}")
+            }
+            if tr.album.len() > 0 {
+                let lnk_st = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 4.0, pad: ui.Insets.xy(4.0, 1.0) })
+                v.row("np_album_btn", ui.Box { style: lnk_st, w: .Hug, h: .Hug, align: .Center, gap: 2.0 }, |mut v| {
+                    v.on_click(.OpenAlbum(tr.album.clone()))
+                    v.describe_click_label("Show songs on ${tr.album}")
+                    v.text_box("np_album", clip_str(tr.album, 36), .Hug, .Hug, sub_st)
+                    icon(mut v, "go", "chevron-right", 11.0, t.muted)
+                })
+                tip_on(mut v, "Show all songs on ${tr.album}")
+            }
+        }
+    }
+    slider(mut v, "seek", "Playback position", s.pos.to_f32(),
+        ui.kit.SliderSpec { min: 0.0, max: if s.dur > 0.0 { s.dur.to_f32() } else { 1.0 }, width: 296.0 },
+        t, |f| .Seek(f))
+    v.row("times", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        v.text("pos", music_player.fmt_time(s.pos), time_st)
+        v.space()
+        v.text("dur", music_player.fmt_time(s.dur), time_st)
+    }
+    let cur_path = local_path(tr)
+    let loved = is_loved(s, cur_path)
+    v.row("transport", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        transport_btn(mut v, "love", "heart", if loved { "Remove from Loved" } else { "Add to Loved" }, if loved { t.accent } else { t.muted }, t, .ToggleLoved)
+        transport_btn(mut v, "shuf", "shuffle", "Shuffle", if s.shuffle { t.accent } else { t.muted }, t, .ToggleShuffle)
+        transport_btn(mut v, "prev", "skip-back", "Previous track", t.text, t, .Prev)
+        play_circle(mut v, "play", s.playing, t, .Toggle)
+        transport_btn(mut v, "next", "skip-forward", "Next track", t.text, t, .Next)
+        transport_btn(mut v, "addpl", "list-plus", "Add to playlist", t.muted, t, .AddToOpen(cur_i))
+    }
+    let vol_icon = if s.volume <= 0.001 { "volume-x" } else if s.volume < 0.5 { "volume-1" } else { "volume-2" }
+    v.row("vol", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        icon(mut v, "vol_ic", vol_icon, 16.0, t.muted)
+        slider(mut v, "volume", "Volume", s.volume,
+            ui.kit.SliderSpec { min: 0.0, max: 1.0, width: 252.0 }, t, |f| .Volume(f))
+    }
+}
+
+
+/// Draws the active lyric line wrapped to the lyrics pane width, with sung words in
+/// accent bold and remaining words in text semibold (word-by-word karaoke highlight).
+priv fn draw_current_line(mut v: ui.View<Msg>, line: music_player.LyricLine, ms: u64, t: AppTheme) {
+    let cur_st = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let sung_st = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_BOLD), color: .Some(t.text) })
+    let sung_bg_st = v.style(ui.Style {
+        bg: .Some(t.accent_soft)
+        radius: 4.0
+        pad: ui.Insets { left: 2.0, top: 0.0, right: 2.0, bottom: 0.0 }
+    })
+    let words = line.words
+    if words.len() == 0 {
+        v.text("cur", line.text, cur_st)
+        return
+    }
+    let font = ui.Font.sized(17.0, ui.FACE_SEMIBOLD)
+    let n = words.len()
+    let sung_n = music_player.sung_words(line, ms)
+    let max_w: f32 = 296.0
+    let start: u64 = 0
+    let row_i: u64 = 0
+    while start < n {
+        let end = start
+        let w: f32 = 0.0
+        while end < n {
+            let ww = v.measure_text(words[end].text, font)
+            let add: f32 = if end == start { ww } else { 5.0 + ww }
+            if end > start && w + add > max_w { break }
+            w += add
+            end += 1
+        }
+        if end == start { end = start + 1 }
+        let sung_end = if sung_n >= end { end } else if sung_n <= start { start } else { sung_n }
+        let sung_txt = music_player.words_span(words.view_of(), start, sung_end)
+        let rest_txt = music_player.words_span(words.view_of(), sung_end, end)
+        v.row("cur_$row_i", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+            if sung_txt.len() > 0 {
+                v.col("sung_bg", ui.Box { style: sung_bg_st, w: .Hug, h: .Hug }, |mut v| {
+                    v.text("sung", sung_txt, sung_st)
+                })
+            }
+            if rest_txt.len() > 0 { v.text("rest", rest_txt, cur_st) }
+        }
+        row_i += 1
+        start = end
+    }
+}
+
+priv fn draw_lyrics(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
+    let head_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let note_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.faint) })
+    let cur_key = match s.current { .Some(i) => if i < s.tracks.len() { local_path(s.tracks[i]) } else { "" }, .None => "" }
+    let transcribing = cur_key.len() > 0 && s.stt_dir.len() > 0 && s.stt_key == cur_key
+    let editing = s.editing_lyrics && cur_key.len() > 0 && s.edit_key == cur_key
+    v.col("lyrics", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        v.row("lyr_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("lyr_title", if editing { "Edit lyrics" } else { "Lyrics" }, head_st)
+            if s.lyrics_source.len() > 0 && !editing {
+                badge(mut v, "lyr_src", source_label(s.lyrics_source), t.card, t.muted, t.border)
+            }
+            v.space()
+            if s.current is .Some(_) && !transcribing && !editing {
+                row_icon(mut v, "lyr_edit", "pencil", "Edit lyrics", t, t.faint, .EditLyricsStart)
+                tip_on(mut v, "Edit the current lyrics and save them")
+                row_icon(mut v, "lyr_retry", "refresh-cw", "Transcribe again with whisper", t, t.faint, .RetryLyrics)
+                tip_on(mut v, "Transcribe the current track again with whisper.cpp")
+            }
+        }
+        if s.current is .None {
+            v.col("lyr_idle", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, top: 42.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                icon(mut v, "lyr_idle_ic", "captions", 30.0, t.faint)
+                v.text("lyr_idle_t", "Play a song to see its lyrics.", note_st)
+                v.text("lyr_idle_h", "Lyrics without a cache are transcribed on this Mac automatically.", hint_st)
+            }
+        } else if editing {
+            v.col("lyr_editor", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                v.row("ed_bar", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.text_box("ed_hint", "Edit each line, keeping its time.", .Fill, .Hug, hint_st)
+                    button_sized(mut v, "ed_add", "+ Line", .Outline, .Sm, t, .EditLyricAdd)
+                    button_sized(mut v, "ed_save", "Save", .Primary, .Sm, t, .EditLyricsSave)
+                    button_sized(mut v, "ed_cancel", "Cancel", .Ghost, .Sm, t, .EditLyricsCancel)
+                }
+                let ed_field_st = v.style(ui.Style {
+                    bg: .Some(t.bg.with_alpha(0.85))
+                    border_w: 1.0
+                    border: .Some(t.input)
+                    radius: 6.0
+                    pad: ui.Insets.xy(8.0, 0.0)
+                })
+                let time_st = v.style(ui.Style {
+                    font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Left),
+                    color: .Some(t.muted),
+                    text_trim: .Cap,
+                })
+                let ed_spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: ed_field_st }
+                v.scroll("lyr_edit_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                    for i in 0..s.edit_lines.len() {
+                        let start_ms: u64 = if i < s.lyrics.len() { s.lyrics[i].start_ms }
+                            else if s.lyrics.len() > 0 { s.lyrics[s.lyrics.len() - 1].start_ms + 4000u64 * (i - s.lyrics.len() + 1) }
+                            else { 4000u64 * i }
+                        v.row("ed_row$i", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            v.text_box("tm", music_player.fmt_time(start_ms.to_f64() / 1000.0), .Fixed { pt: 34.0 }, .Hug, time_st)
+                            v.field("ed_$i", "Lyric line ${i + 1}", s.edit_lines[i], ed_spec, |move text| .EditLyricLine(i, move text))
+                        }
+                    }
+                }
+            }
+        } else if transcribing {
+            v.row("lyr_busy", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                spinner(mut v, "lyr_sp", 22.0, t.accent)
+                v.col("busy_txt", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text("busy_t", "Transcribing lyrics...", note_st)
+                    v.text("busy_h", "Running whisper.cpp on this Mac; lines appear when it finishes.", hint_st)
+                }
+            }
+        } else if s.lyrics.len() > 0 {
+            let ms: u64 = if s.pos > 0.0 { (s.pos * 1000.0).to_u64() } else { 0 }
+            let active: Option<u64> = music_player.active_line(s.lyrics.view_of(), ms)
+            let first: u64 = match active {
+                .Some(a) => if a > 3 { a - 3 } else { 0 }
+                .None => 0
+            }
+            let last: u64 = std.num.min(first + 9, s.lyrics.len())
+            v.col("lyr_lines", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                for li in first..last {
+                    let line = s.lyrics[li]
+                    let is_cur = match active { .Some(a) => a == li, .None => false }
+                    if is_cur {
+                        draw_current_line(mut v, line, ms, t)
+                    } else {
+                        let ink = t.muted
+                        let ln_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(ink) })
+                        v.text("l$li", line.text, ln_st)
+                    }
+                }
+            }
+        } else {
+            let msg_txt = if s.lyrics_status.len() > 0 { s.lyrics_status.clone() } else { "No lyrics for this track yet." }
+            v.col("lyr_none", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets { left: 0.0, top: 30.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                icon(mut v, "lyr_none_ic", "mic", 28.0, t.faint)
+                v.text("lyr_none_t", msg_txt, note_st)
+                button_sized(mut v, "lyr_retry_btn", "Transcribe with whisper", .Outline, .Sm, t, .RetryLyrics)
+                tip_on(mut v, "Run local whisper.cpp transcription for this track")
+            }
+        }
+    }
+}
+
+priv fn draw_right(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
+    let panel_bg = if bg_visible(s) { t.panel.with_alpha(blend_panel(s)) } else { t.panel }
+    let panel_st = v.style(ui.Style { bg: .Some(panel_bg), pad: ui.Insets.all(16.0) })
+    v.col("right", ui.Box { style: panel_st, w: .Fixed { pt: 336.0 }, h: .Fill, gap: 12.0 }) { mut v =>
+        if s.current is .None {
+            v.col("np_idle", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets { left: 0.0, top: 20.0, right: 0.0, bottom: 10.0 } }) { mut v =>
+                icon(mut v, "np_idle_ic", "music-2", 34.0, t.faint)
+                v.text("np_idle_t", "Nothing playing", v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.muted) }))
+                v.text("np_idle_h", "Pick a track from the list to begin.", v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) }))
+            }
+        } else {
+            draw_now_playing(mut v, s, t)
+        }
+        separator(mut v, "sep_lyr", t.border)
+        draw_lyrics(mut v, s, t)
+    }
+}
+
+fn draw(wid: ui.app.Main, s: PlayerState, mut v: ui.View<Msg>) {
+    let t = current_palette(s)
+    let vw = v.width()
+    let vh = v.height()
+    let compact = vw < 940.0
+    let has_bg = bg_visible(s) && !ui.ImageId.is_none(s.bg_image)
+    // Cover-fit the background: preserve its aspect ratio and crop the overflow, like
+    // CSS `background-size: cover; background-position: center`. Recomputed from the
+    // viewport each frame so resizing the window adapts the image.
+    let ar = if s.bg_aspect > 0.01 && std.f32.is_finite(s.bg_aspect) { s.bg_aspect } else { 1.7778 }
+    let win_ar = if vh > 0.0 { vw / vh } else { ar }
+    let iw = if ar > win_ar { vh * ar } else { vw }
+    let ih = if ar > win_ar { vh } else { vw / ar }
+    let root_st = v.style(ui.Style { bg: .Some(t.bg), clip_children: true })
+    v.stack("root", ui.Box { style: root_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        if has_bg {
+            // Wallpaper behind translucent panes, with a scrim tuned by the blend slider.
+            v.image("bg", ui.Size { w: iw, h: ih }, s.bg_image)
+            let scrim = v.style(ui.Style { bg: .Some(t.bg.with_alpha(blend_scrim(s))) })
+            v.rect("scrim", ui.Box { style: scrim, w: .Fill, h: .Fill })
+        }
+        // Full-size-content titlebar: the top inset clears the macOS traffic-light buttons.
+        let top_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 34.0, right: 0.0, bottom: 0.0 } })
+        v.col("top", ui.Box { style: top_st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            v.key(ui.KeyIn.Space, ui.Mods {}, .Toggle)
+            v.key(ui.KeyIn.Right, ui.Mods {}, .Next)
+            v.key(ui.KeyIn.Left, ui.Mods {}, .Prev)
+            v.key(ui.KeyIn.Up, ui.Mods {}, .ListWheel(-1.0))
+            v.key(ui.KeyIn.Down, ui.Mods {}, .ListWheel(1.0))
+            v.key(ui.KeyIn.PageUp, ui.Mods {}, .ListWheel(-10.0))
+            v.key(ui.KeyIn.PageDown, ui.Mods {}, .ListWheel(10.0))
+            v.key(ui.KeyIn.Home, ui.Mods {}, .ListHome)
+            v.key(ui.KeyIn.End, ui.Mods {}, .ListEnd)
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
+            v.row("panes", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                if !compact {
+                    draw_sidebar(mut v, s, t, false)
+                    v.rect("sep_l", ui.Box { style: v.style(ui.Style { bg: .Some(t.border) }), w: .Fixed { pt: 1.0 }, h: .Fill })
+                }
+                draw_center(mut v, s, t)
+                v.rect("sep_r", ui.Box { style: v.style(ui.Style { bg: .Some(t.border) }), w: .Fixed { pt: 1.0 }, h: .Fill })
+                draw_right(mut v, s, t)
+            }
+        }
+        // Compact layout: the sidebar slides over the content instead of squeezing it.
+        if compact && s.sidebar_open {
+            let ov_st = v.style(ui.Style { overlay: true, blocks_input: true })
+            v.stack("sb_overlay", ui.Box { style: ov_st, w: .Fill, h: .Fill }, |mut v| {
+                let scrim_st = v.style(ui.Style { bg: .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.38 }) })
+                v.col("sb_scrim", ui.Box { style: scrim_st, w: .Fill, h: .Fill }, |mut v| {
+                    v.on_click(.ToggleSidebar)
+                })
+                let pos_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 34.0, right: 0.0, bottom: 0.0 } })
+                v.col("sb_pos", ui.Box { style: pos_st, w: .Fill, h: .Fill, align: .Start, justify: .Start }, |mut v| {
+                    v.row("sb_drawer", ui.Box { w: .Fixed { pt: 233.0 }, h: .Fill, gap: 0.0 }, |mut v| {
+                        draw_sidebar(mut v, s, t, true)
+                        v.rect("sb_edge", ui.Box { style: v.style(ui.Style { bg: .Some(t.border) }), w: .Fixed { pt: 1.0 }, h: .Fill })
+                    })
+                })
+            })
+        }
+        if s.tip.len() > 0 {
+            let layer_st = v.style(ui.Style { overlay: true, blocks_input: false })
+            let max_x = std.num.max(8.0, vw - 300.0)
+            let max_y = std.num.max(8.0, vh - 48.0)
+            let tx = std.f32.max(8.0, std.f32.min(s.tip_x + 12.0, max_x))
+            let ty = std.f32.max(8.0, std.f32.min(s.tip_y + 18.0, max_y))
+            v.col("tip_layer", ui.Box {
+                style: layer_st, w: .Fill, h: .Fill, align: .Start, justify: .Start,
+                pad: ui.Insets { left: tx, top: ty, right: 0.0, bottom: 0.0 }
+            }) { mut v =>
+                v.decorative()
+                let chip_st = v.style(ui.Style {
+                    overlay: true, blocks_input: false, bg: .Some(t.panel.with_alpha(0.97)),
+                    border_w: 1.0, border: .Some(t.border), radius: 8.0,
+                    pad: ui.Insets.xy(10.0, 5.0), shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.3
+                })
+                v.row("tip_chip", ui.Box { style: chip_st, w: .Hug, h: .Hug, align: .Center }, |mut v| {
+                    v.text("t", s.tip, v.style(ui.Style {
+                        font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center),
+                        color: .Some(t.text),
+                        text_trim: .Cap,
+                    }))
+                })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
+fn on(mut s: PlayerState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { Audio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, ui.desktop.Host }
+{
+    match move msg {
+        .Search(text) => {
+            s.query = move text
+            refresh(mut s)
+        }
+        .OpenFolder => {
+            let opts = ui.desktop.OpenFileOptions { can_choose_directories: true, can_choose_files: false, title: .Some("Open a music folder") }
+            let got: Option<Vec<str>> = try { ui.desktop.open_files(opts)? } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => Option.None }
+            match got {
+                .Some(ps) => if ps.len() > 0 { s.sidebar_open = false; open_folder(mut s, ps[0].clone()) }
+                .None => {}
+            }
+        }
+        .RescanFolder => {
+            if s.folder.len() > 0 {
+                let cur_path = match s.current { .Some(i) => if i < s.tracks.len() { local_path(s.tracks[i]) } else { "" }, .None => "" }
+                let dir = s.folder.clone()
+                let scanned_tracks = scan_into_library(dir)
+                let scanned = scanned_tracks.len()
+                if scanned == 0 {
+                    s.status = "No mp3/flac/m4a/wav files found in $dir."
+                } else {
+                    let lib = load_library()
+                    if lib.len() > 0 { s.tracks = move lib } else { s.tracks = move scanned_tracks }
+                    // keep the playing track selected if it is still in the library
+                    s.current = .None
+                    if cur_path.len() > 0 {
+                        for i in 0..s.tracks.len() {
+                            if local_path(s.tracks[i]) == cur_path { s.current = .Some(i) }
+                        }
+                    }
+                    s.lyrics_ready = music_player.cache_lyric_paths()
+                    let pl_sel = s.playlist_sel
+                    let pl_open = s.playlist_open
+                    refresh(mut s)
+                    s.playlist_sel = pl_sel
+                    s.playlist_open = pl_open
+                    s.status = "Rescanned $scanned tracks in $dir  ·  ${s.tracks.len()} in library"
+                    if s.settings_open { refresh_stats(mut s) }
+                }
+            }
+        }
+        .Play(i) => {
+            let started = play_track(mut s, i)
+            if started { cmds.after(std.time.millis(500), .TranscribeTick) }
+            cmds.after(std.time.millis(200), .Tick)
+        }
+        .PlayAll => {
+            if s.visible.len() > 0 {
+                let first = s.visible[0]
+                let started = play_track(mut s, first)
+                if started { cmds.after(std.time.millis(500), .TranscribeTick) }
+                cmds.after(std.time.millis(200), .Tick)
+            }
+        }
+        .Toggle => {
+            if s.current is .None {
+                if s.visible.len() > 0 {
+                    let first = s.visible[0]
+                    let started = play_track(mut s, first)
+                    if started { cmds.after(std.time.millis(500), .TranscribeTick) }
+                    cmds.after(std.time.millis(200), .Tick)
+                }
+            } else if s.h != 0 {
+                Audio.toggle(s.h)
+                s.playing = Audio.is_playing(s.h) != 0
+                if !s.playing { flush_listen(mut s) }
+                cmds.after(std.time.millis(200), .Tick)
+            }
+        }
+        .Next => {
+            if s.visible.len() > 0 {
+                let nxt = next_index(s, true)
+                let started = play_track(mut s, nxt)
+                if started { cmds.after(std.time.millis(500), .TranscribeTick) }
+                cmds.after(std.time.millis(200), .Tick)
+            }
+        }
+        .Prev => {
+            if s.visible.len() > 0 {
+                let prv = next_index(s, false)
+                let started = play_track(mut s, prv)
+                if started { cmds.after(std.time.millis(500), .TranscribeTick) }
+                cmds.after(std.time.millis(200), .Tick)
+            }
+        }
+        .Seek(secs) => {
+            if s.h != 0 {
+                Audio.seek(s.h, secs.to_f64())
+                s.pos = secs.to_f64()
+            }
+        }
+        .Volume(vol) => {
+            s.volume = vol
+            if s.h != 0 { Audio.volume(s.h, vol.to_f64()) }
+        }
+        .Tick => {
+            if s.h != 0 {
+                let prev = s.pos
+                let new_pos = Audio.position(s.h)
+                s.pos = new_pos
+                s.dur = Audio.duration(s.h)
+                s.playing = Audio.is_playing(s.h) != 0
+                if s.playing && new_pos > prev {
+                    let delta = new_pos - prev
+                    if delta > 0.0 && delta < 3.0 {
+                        s.session_ms += (delta * 1000.0).to_u64()
+                    }
+                }
+                if s.session_ms >= 3000u64 { flush_listen(mut s) }
+                let done = Audio.did_finish(s.h) != 0
+                if done {
+                    flush_listen(mut s)
+                    if s.visible.len() > 0 {
+                        let nxt = next_index(s, true)
+                        let started = play_track(mut s, nxt)
+                        if started { cmds.after(std.time.millis(500), .TranscribeTick) }
+                    }
+                }
+                if s.playing || s.current is .Some(_) {
+                    cmds.after(std.time.millis(200), .Tick)
+                }
+            }
+        }
+        .TranscribeTick => {
+            if s.stt_dir.len() > 0 {
+                s.stt_polls += 1
+                match stt_poll(s.stt_dir) {
+                    SttPoll.Running => {
+                        cmds.after(std.time.millis(450), .TranscribeTick)
+                    }
+                    SttPoll.Done(lrc) => {
+                        music_player.cache_put(s.stt_key, lrc, true, "stt")
+                        remember_ready(mut s, s.stt_key)
+                        let cur_key = match s.current { .Some(i) => if i < s.tracks.len() { local_path(s.tracks[i]) } else { "" }, .None => "" }
+                        if s.stt_key == cur_key && s.stt_key == s.lyrics_for {
+                            let lines = music_player.parse_lrc(lrc, true)
+                            if lines.len() > 0 {
+                                s.lyrics = move lines
+                                s.lyrics_source = "stt"
+                                s.lyrics_status = ""
+                            } else {
+                                s.lyrics = []
+                                s.lyrics_status = "Whisper produced no usable lines."
+                            }
+                        }
+                        s.stt_dir = ""
+                        s.stt_polls = 0
+                        s.stt_key = ""
+                    }
+                    SttPoll.Failed(why) => {
+                        let cur_key = match s.current { .Some(i) => if i < s.tracks.len() { local_path(s.tracks[i]) } else { "" }, .None => "" }
+                        if s.stt_key == cur_key && s.stt_key == s.lyrics_for {
+                            s.lyrics_status = "Transcription failed: $why"
+                        }
+                        s.stt_dir = ""
+                        s.stt_polls = 0
+                        s.stt_key = ""
+                    }
+                }
+            }
+        }
+        .RetryLyrics => {
+            if force_stt(mut s) {
+                cmds.after(std.time.millis(500), .TranscribeTick)
+            }
+        }
+        .OpenThemes => {
+            s.sidebar_open = false
+            s.themes_open = true
+            s.settings_open = false
+            s.about_open = false
+            s.add_track = .None
+            s.theme_tab = tab_for_theme(s, s.theme)
+            s.themes_subtab = 0u64
+        }
+        .SetThemesSubtab(k) => {
+            if k < 2u64 { s.themes_subtab = k }
+            s.pull_status = ""
+            s.tip = ""
+            s.tip_want = ""
+        }
+        .OpenSettings => {
+            s.sidebar_open = false
+            s.settings_open = true
+            s.themes_open = false
+            s.about_open = false
+            s.add_track = .None
+            refresh_stats(mut s)
+        }
+        .OpenAbout => {
+            s.sidebar_open = false
+            s.about_open = true
+            s.themes_open = false
+            s.settings_open = false
+            s.add_track = .None
+        }
+        .ClosePanel => {
+            s.themes_open = false
+            s.settings_open = false
+            s.about_open = false
+        }
+        .Escape => {
+            if s.editing_lyrics {
+                s.editing_lyrics = false
+                s.edit_lines = []
+                s.edit_key = ""
+            } else if s.themes_open || s.settings_open || s.about_open {
+                s.themes_open = false
+                s.settings_open = false
+                s.about_open = false
+            } else if s.sidebar_open {
+                s.sidebar_open = false
+            }
+            s.tip = ""
+            s.tip_want = ""
+        }
+        .OpenUrl(url) => {
+            let c = std.sys.command("/usr/bin/open")
+            std.sys.arg(mut c, url)
+            let res: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(c)?) } catch { std.sys.IoError { .. } => Option.None }
+            let ok = match res { .Some(o) => o.status is std.sys.Exit.Code { code: 0 }, .None => false }
+            if !ok { s.status = "Could not open $url" }
+        }
+        .SetThemeTab(tab) => { if tab < 4u64 { s.theme_tab = tab } }
+        .CloseThemes => { s.themes_open = false }
+        .ApplyTheme(i) => {
+            if i < theme_total(s) {
+                let tid = id_of(s, i)
+                s.theme = i
+                if tid.len() > 0 { save_theme_id(tid) }
+                s.bg_dirty = true
+            }
+        }
+        .SetBgOpacity(v) => {
+            let clamped = if std.f32.is_finite(v) { std.f32.max(0.0, std.f32.min(1.0, v)) } else { 0.30 }
+            s.bg_opacity = clamped
+            save_bg_opacity(clamped)
+        }
+        .ToggleAdaptBg => {
+            s.adapt_bg = !s.adapt_bg
+            save_adapt_bg(s.adapt_bg)
+            s.bg_dirty = true
+        }
+        .SelectNoBg => {
+            s.no_bg = true
+            save_no_bg(true)
+            s.bg_dirty = true
+        }
+        .SelectBuiltinBg(k) => {
+            if k < 5u64 {
+                let stem = DEFAULT_BGS[k].clone()
+                s.use_builtin_bg = stem.clone()
+                save_use_builtin_bg(stem)
+                s.use_user_bg = ""
+                save_use_user_bg("")
+                s.no_bg = false
+                save_no_bg(false)
+                s.bg_dirty = true
+            }
+        }
+        .SelectThemeBg(k) => {
+            s.no_bg = false
+            save_no_bg(false)
+            s.use_builtin_bg = ""
+            save_use_builtin_bg("")
+            s.use_user_bg = ""
+            save_use_user_bg("")
+            if s.theme >= THEME_COUNT {
+                let p = s.theme - THEME_COUNT
+                if p < s.pulled.len() && k < s.pulled[p].backgrounds.len() {
+                    s.pulled[p].bg = k
+                    let stem = s.pulled[p].backgrounds[k].clone()
+                    let dir = s.pulled[p].dir.clone()
+                    save_pulled_bg(dir, stem)
+                    s.bg_dirty = true
+                }
+            } else if s.theme >= THEME_OMARCHY_START && s.theme < THEME_OMARCHY_START + THEME_OMARCHY_COUNT {
+                let ix = s.theme - THEME_OMARCHY_START
+                if ix < s.builtin_bgs.len() && k < s.builtin_bgs[ix].stems.len() {
+                    s.builtin_bgs[ix].sel = k
+                    let stem = s.builtin_bgs[ix].stems[k].clone()
+                    let slug = s.builtin_bgs[ix].slug.clone()
+                    save_theme_bg_sel(slug, stem)
+                    s.bg_dirty = true
+                }
+            } else if theme_wallpaper_slug(s.theme).len() > 0 {
+                s.bg_dirty = true
+            }
+        }
+        .SelectUserBg(k) => {
+            if k < s.user_bgs.len() {
+                let stem = s.user_bgs[k].clone()
+                s.use_user_bg = stem.clone()
+                save_use_user_bg(stem)
+                s.use_builtin_bg = ""
+                save_use_builtin_bg("")
+                s.no_bg = false
+                save_no_bg(false)
+                s.bg_dirty = true
+            }
+        }
+        .DeleteUserBg(k) => {
+            if k < s.user_bgs.len() {
+                let stem = s.user_bgs[k].clone()
+                delete_user_bg(stem)
+                if s.use_user_bg == stem {
+                    s.use_user_bg = ""
+                    save_use_user_bg("")
+                    s.bg_dirty = true
+                }
+                s.user_bgs = load_user_bgs()
+                s.status = "Deleted background $stem."
+            }
+        }
+        .UploadBackground => {
+            let opts = ui.desktop.OpenFileOptions {
+                can_choose_files: true
+                can_choose_directories: false
+                allows_multiple: true
+                title: .Some("Choose background image(s)")
+                allowed_extensions: ["jpg", "jpeg", "png", "tiff", "bmp"]
+            }
+            let got: Option<Vec<str>> = try { ui.desktop.open_files(opts)? } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => Option.None }
+            match got {
+                .Some(paths) => {
+                    let dir = user_bg_root()
+                    let home = std.sys.Env.var("HOME") ?? ""
+                    if dir.len() > 0 && home.len() > 0 {
+                        let _: Option<()> = try { std.sys.Fs.make_dir_all(dir)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+                        let first = ""
+                        for src in paths {
+                            let base = file_stem(src)
+                            let mut_stem = base.clone()
+                            let n: u64 = 1
+                            while (std.sys.Fs.exists("$dir/$mut_stem.jpg") ?? false) {
+                                mut_stem = "${base}-$n"
+                                n += 1
+                            }
+                            let dst = "$dir/$mut_stem.jpg"
+                            let c = std.sys.command("/usr/bin/sips")
+                            std.sys.arg(mut c, "-Z")
+                            std.sys.arg(mut c, "1280")
+                            std.sys.arg(mut c, "-s")
+                            std.sys.arg(mut c, "format")
+                            std.sys.arg(mut c, "jpeg")
+                            std.sys.arg(mut c, "-s")
+                            std.sys.arg(mut c, "formatOptions")
+                            std.sys.arg(mut c, "70")
+                            std.sys.arg(mut c, src)
+                            std.sys.arg(mut c, "--out")
+                            std.sys.arg(mut c, dst)
+                            let res: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(c)?) } catch { std.sys.IoError { .. } => Option.None }
+                            let ok = match res { .Some(o) => o.status is std.sys.Exit.Code { code: 0 }, .None => false }
+                            if ok && first.len() == 0 { first = mut_stem.clone() }
+                        }
+                        s.user_bgs = load_user_bgs()
+                        if first.len() > 0 {
+                            s.use_user_bg = first.clone()
+                            save_use_user_bg(first)
+                            s.use_builtin_bg = ""
+                            save_use_builtin_bg("")
+                            s.no_bg = false
+                            save_no_bg(false)
+                            s.bg_dirty = true
+                            s.pull_status = "Added background ${bg_friendly_label(first, 0)}."
+                        } else {
+                            s.pull_status = "Could not read that image (use JPG or PNG)."
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .PullQuery(text) => { s.pull_query = move text }
+        .PullTheme => {
+            if s.pull_dir.len() == 0 {
+                let q = s.pull_query.trim().clone()
+                if q.len() == 0 {
+                    s.pull_status = "Enter a theme slug or URL from themes.omarchy.org."
+                } else if pull_start(mut s, q) {
+                    s.pull_status = "Pulling theme from themes.omarchy.org..."
+                    cmds.after(std.time.millis(600), .PullTick)
+                }
+            }
+        }
+        .PullTick => {
+            if s.pull_dir.len() > 0 {
+                s.pull_polls += 1
+                match pull_poll(s.pull_dir) {
+                    PullPoll.Running => { cmds.after(std.time.millis(600), .PullTick) }
+                    PullPoll.Done(slug) => {
+                        s.pulled = load_pulled_themes()
+                        let found: Option<u64> = .None
+                        for k in 0..s.pulled.len() {
+                            if s.pulled[k].slug == slug { found = .Some(k) }
+                        }
+                        match found {
+                            .Some(k) => {
+                                s.theme = THEME_COUNT + k
+                                let tid = id_of(s, s.theme)
+                                save_theme_id(tid)
+                                s.bg_dirty = true
+                                s.theme_tab = 3u64
+                                s.pull_status = "Pulled ${s.pulled[k].name} (${s.pulled[k].backgrounds.len()} backgrounds)."
+                            }
+                            .None => { s.pull_status = "Pull finished but the theme did not load." }
+                        }
+                        s.pull_dir = ""
+                        s.pull_polls = 0
+                    }
+                    PullPoll.Failed(why) => {
+                        s.pull_status = "Pull failed: $why"
+                        s.pull_dir = ""
+                        s.pull_polls = 0
+                    }
+                }
+            }
+        }
+        .EditLyricsStart => {
+            let cur = match s.current { .Some(i) => i, .None => return }
+            if cur >= s.tracks.len() { return }
+            let key = local_path(s.tracks[cur])
+            if key.len() == 0 { return }
+            s.edit_key = key
+            s.edit_lines = []
+            for i in 0..s.lyrics.len() {
+                s.edit_lines.push(s.lyrics[i].text.clone())
+            }
+            if s.edit_lines.len() == 0 { s.edit_lines.push("") }
+            s.editing_lyrics = true
+        }
+        .EditLyricLine(i, text) => {
+            if i < s.edit_lines.len() { s.edit_lines[i] = move text }
+        }
+        .EditLyricAdd => {
+            if s.editing_lyrics { s.edit_lines.push("") }
+        }
+        .EditLyricsCancel => {
+            s.editing_lyrics = false
+            s.edit_lines = []
+            s.edit_key = ""
+        }
+        .EditLyricsSave => {
+            if s.editing_lyrics {
+                let cur = match s.current { .Some(i) => i, .None => 0u64 }
+                if cur < s.tracks.len() {
+                    let key = local_path(s.tracks[cur])
+                    if key.len() > 0 && key == s.edit_key {
+                        let out = build_edited_lrc(s.edit_lines.view_of(), s.lyrics.view_of())
+                        if out.len() > 0 {
+                            music_player.cache_put(key, out, true, "edited")
+                            remember_ready(mut s, key)
+                            let lines = music_player.parse_lrc(out, true)
+                            if lines.len() > 0 {
+                                s.lyrics = move lines
+                                s.lyrics_source = "edited"
+                                s.lyrics_status = ""
+                                s.status = "Lyrics saved."
+                            }
+                        }
+                        s.editing_lyrics = false
+                        s.edit_lines = []
+                        s.edit_key = ""
+                    }
+                }
+            }
+        }
+        .Nav(k) => {
+            s.sidebar_open = false
+            s.history = []
+            s.nav = k
+            s.themes_open = false
+            s.settings_open = false
+            s.about_open = false
+            s.playlist_open = false
+            s.drill_kind = 0
+            s.drill_key = ""
+            s.add_track = .None
+            s.tip = ""
+            s.tip_want = ""
+            s.list_top = 0u64
+            refresh(mut s)
+            reveal_current(mut s)
+        }
+        .OpenGroup(key) => {
+            if s.playlist_open { return }
+            push_view(mut s)
+            s.themes_open = false
+            s.settings_open = false
+            s.about_open = false
+            s.drill_kind = if s.nav == 1 { 1 } else { 2 }
+            s.drill_key = move key
+            s.query = ""
+            s.tip = ""
+            s.tip_want = ""
+            s.list_top = 0u64
+            refresh(mut s)
+            reveal_current(mut s)
+        }
+        .OpenArtist(name) => {
+            if name.len() > 0 {
+                push_view(mut s)
+                s.themes_open = false
+                s.settings_open = false
+                s.about_open = false
+                s.playlist_open = false
+                s.nav = 2
+                s.drill_kind = 2
+                s.drill_key = move name
+                s.query = ""
+                s.add_track = .None
+                s.tip = ""
+                s.tip_want = ""
+                s.list_top = 0u64
+                refresh(mut s)
+                reveal_current(mut s)
+            }
+        }
+        .OpenAlbum(name) => {
+            if name.len() > 0 {
+                push_view(mut s)
+                s.themes_open = false
+                s.settings_open = false
+                s.about_open = false
+                s.playlist_open = false
+                s.nav = 1
+                s.drill_kind = 1
+                s.drill_key = move name
+                s.query = ""
+                s.add_track = .None
+                s.tip = ""
+                s.tip_want = ""
+                s.list_top = 0u64
+                refresh(mut s)
+                reveal_current(mut s)
+            }
+        }
+        .ToggleSidebar => { s.sidebar_open = !s.sidebar_open }
+        .Tip(text, x, y) => {
+            if text.len() == 0 {
+                s.tip = ""
+                s.tip_want = ""
+                s.tip_want = ""
+            } else if s.tip != text && s.tip_want != text {
+                s.tip_want = text.clone()
+                s.tip_x = x
+                s.tip_y = y
+                cmds.after(std.time.millis(380), .TipShow(text))
+            }
+        }
+        .TipShow(text) => {
+            if s.tip_want == text { s.tip = move text }
+        }
+        .Back => {
+            if s.history.len() > 0 {
+                let popped: Option<ViewPos> = try { Option.Some(s.history.pop()?) } catch { std.NotFound {} => Option.None }
+                match popped {
+                    .Some(v) => {
+                        s.playlist_open = v.playlist_open
+                        s.playlist_sel = v.playlist_sel
+                        s.nav = v.nav
+                        s.drill_kind = v.drill_kind
+                        s.drill_key = move v.drill_key
+                        s.query = move v.query
+                        s.themes_open = false
+                        s.settings_open = false
+                        s.about_open = false
+                        s.add_track = .None
+                        s.tip = ""
+                        s.tip_want = ""
+                        s.list_top = 0u64
+                        refresh(mut s)
+                        reveal_current(mut s)
+                    }
+                    .None => {}
+                }
+            } else {
+                s.drill_kind = 0
+                s.drill_key = ""
+                s.tip = ""
+                s.tip_want = ""
+                s.list_top = 0u64
+                refresh(mut s)
+                reveal_current(mut s)
+            }
+        }
+        .SortBy(k) => {
+            let recent_view = !s.playlist_open && s.nav == 3
+            let album_view = !s.playlist_open && s.nav == 1 && s.drill_kind != 0
+            if recent_view {
+                s.recent_sort = k
+                s.recent_asc = default_asc_for(k)
+            } else if album_view {
+                s.album_sort = k
+                s.asc = default_asc_for(k)
+            } else {
+                s.sort_kind = k
+                s.asc = default_asc_for(k)
+            }
+            refresh(mut s)
+        }
+        .ToggleAsc => {
+            if !s.playlist_open && s.nav == 3 { s.recent_asc = !s.recent_asc } else { s.asc = !s.asc }
+            refresh(mut s)
+        }
+        .ToggleShuffle => { s.shuffle = !s.shuffle }
+        .PickPlaylist(pi) => {
+            if pi < s.playlists.len() {
+                s.sidebar_open = false
+                push_view(mut s)
+                s.themes_open = false
+                s.settings_open = false
+                s.about_open = false
+                s.playlist_open = true
+                s.playlist_sel = pi
+                s.drill_kind = 0
+                s.drill_key = ""
+                s.add_track = .None
+                s.tip = ""
+                s.tip_want = ""
+                s.list_top = 0u64
+                refresh(mut s)
+                reveal_current(mut s)
+            }
+        }
+        .NewPlaylistOpen => { s.new_pl_open = true }
+        .NewPlaylistCancel => { s.new_pl_open = false; s.new_pl_name = "" }
+        .NewPlaylistName(text) => { s.new_pl_name = move text }
+        .CreatePlaylist => {
+            let name = s.new_pl_name.trim().clone()
+            if name.len() == 0 {
+                s.status = "Enter a playlist name first."
+            } else {
+                let paths: Vec<str> = []
+                s.playlists.push(Playlist { name: move name, paths: move paths })
+                s.playlist_sel = s.playlists.len() - 1
+                s.playlist_open = true
+                s.new_pl_open = false
+                s.new_pl_name = ""
+                save_playlists_state(s)
+                refresh(mut s)
+                s.status = "Playlist created."
+            }
+        }
+        .DeletePlaylist => {
+            if s.playlist_open && s.playlist_sel < s.playlists.len() {
+                let removed_name = s.playlists[s.playlist_sel].name.clone()
+                let kept: Vec<Playlist> = []
+                for i in 0..s.playlists.len() {
+                    if i != s.playlist_sel {
+                        kept.push(Playlist { name: s.playlists[i].name.clone(), paths: s.playlists[i].paths.clone() })
+                    }
+                }
+                s.playlists = move kept
+                s.playlist_open = false
+                s.playlist_sel = 0
+                s.nav = 0
+                s.drill_kind = 0
+                save_playlists_state(s)
+                refresh(mut s)
+                s.status = "Deleted playlist $removed_name."
+            }
+        }
+        .AddToOpen(ti) => {
+            if ti < s.tracks.len() {
+                s.add_track = .Some(ti)
+                s.add_open = false
+                s.themes_open = false
+                s.settings_open = false
+                s.about_open = false
+            }
+        }
+        .ListWheel(dir) => {
+            let max_top = if s.visible.len() > TRACK_WINDOW_ROWS { s.visible.len() - TRACK_WINDOW_ROWS } else { 0u64 }
+            let rows = std.f32.abs(dir).to_u64()
+            if rows > 0u64 {
+                if dir > 0.0 {
+                    s.list_top = std.num.min(s.list_top + rows, max_top)
+                } else if s.list_top > rows {
+                    s.list_top = s.list_top - rows
+                } else {
+                    s.list_top = 0u64
+                }
+            }
+        }
+        .ListHome => { s.list_top = 0u64 }
+        .ListEnd => {
+            s.list_top = if s.visible.len() > TRACK_WINDOW_ROWS { s.visible.len() - TRACK_WINDOW_ROWS } else { 0u64 }
+        }
+        .ToggleLoved => {
+            let cur = match s.current { .Some(i) => i, .None => 0u64 }
+            toggle_loved_at(mut s, cur)
+        }
+        .ToggleLovedAt(idx) => { toggle_loved_at(mut s, idx) }
+        .AddToToggle => { s.add_open = !s.add_open }
+        .AddToPick(pi) => {
+            match s.add_track {
+                .Some(ti) => {
+                    if ti < s.tracks.len() && pi < s.playlists.len() {
+                        let path = local_path(s.tracks[ti])
+                        let title = s.tracks[ti].title.clone()
+                        let already = playlist_has(s.playlists[pi], path)
+                        if !already {
+                            s.playlists[pi].paths.push(path.clone())
+                            s.status = "Added \"$title\" to ${s.playlists[pi].name}."
+                        } else {
+                            let kept: Vec<str> = []
+                            for p in s.playlists[pi].paths { if p != path { kept.push(p.clone()) } }
+                            s.playlists[pi].paths = move kept
+                            s.status = "Removed \"$title\" from ${s.playlists[pi].name}."
+                        }
+                        save_playlists_state(s)
+                        if s.playlist_open && s.playlist_sel == pi { refresh(mut s) }
+                    }
+                    // Keep the bar and menu open so one song can be toggled into several playlists.
+                }
+                .None => {}
+            }
+        }
+        .AddToClose => { s.add_track = .None; s.add_open = false }
+        .RemoveFromPlaylist(ti) => {
+            if s.playlist_open && s.playlist_sel < s.playlists.len() && ti < s.tracks.len() {
+                let path = local_path(s.tracks[ti])
+                let kept: Vec<str> = []
+                for p in s.playlists[s.playlist_sel].paths { if p != path { kept.push(p.clone()) } }
+                s.playlists[s.playlist_sel].paths = move kept
+                let name = s.playlists[s.playlist_sel].name.clone()
+                save_playlists_state(s)
+                refresh(mut s)
+                s.status = "Removed from $name."
+            }
+        }
+    }
+}
+
+/// Window shell: macOS chrome follows the chosen appearance.
+fn shell(s: PlayerState, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let th: ui.tokens.Theme = if light_of(s, s.theme) { .Light } else { .Dark }
+    sh.window_with(ui.app.MAIN, "So7o Music", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size { w: 1120.0, h: 760.0 } },
+        theme: th,
+    })
+}
+
+/// True when macOS is in Dark Mode (`defaults read -g AppleInterfaceStyle`).
+priv fn system_is_dark() -> bool needs { std.sys.Env, std.sys.Process } {
+    let pref = match std.sys.Env.var("SO7O_MUSIC_APPEARANCE") { .Some(v) => v, .None => std.sys.Env.var("EARL_APPEARANCE") ?? "" }
+    if pref == "light" { return false }
+    if pref == "dark" { return true }
+    let cmd = std.sys.command("/usr/bin/defaults")
+    std.sys.arg(mut cmd, "read")
+    std.sys.arg(mut cmd, "-g")
+    std.sys.arg(mut cmd, "AppleInterfaceStyle")
+    let out: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option.None }
+    match out {
+        .Some(o) => o.stdout.trim() == "Dark"
+        .None => false
+    }
+}
+
+/// Startup folder: `SO7O_MUSIC_DIR` (legacy `EARL_MUSIC_DIR`), else the last folder opened.
+priv fn startup_folder() -> str needs { std.sys.Env, std.sys.Fs } {
+    let env_dir = match std.sys.Env.var("SO7O_MUSIC_DIR") { .Some(v) => v, .None => std.sys.Env.var("EARL_MUSIC_DIR") ?? "" }
+    if env_dir.len() > 0 { return env_dir }
+    let last = load_last_folder()
+    if last.len() > 0 && (std.sys.Fs.exists(last) ?? false) { return last }
+    ""
+}
+
+
+/// Reads a whole file into a byte vector (for JPEG wallpapers).
+priv fn read_file_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(s) = st else { return Option.None }
+    if s.len == 0 || s.len > 8_388_608 { return Option.None }
+    let fd: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(f) = fd else { return Option.None }
+    let out = std.bytes.Bytes.with_capacity(s.len)
+    let got: Option<u64> = try { Option.Some(std.sys.Fs.read_at(f, 0u64, s.len, mut out)?) } catch { std.sys.IoError { .. } => Option.None }
+    std.sys.Fs.close_quiet(move f)
+    match got {
+        .Some(_) => Option.Some(out.view_of().to_vec())
+        .None => Option.None
+    }
+}
+
+/// JPEG SOF dimensions (width, height) read from the header; no pixel decode needed.
+priv fn jpeg_dims(b: [u8]) -> Option<(u32, u32)> {
+    if b.len() < 4 || b[0] != 0xffu8 || b[1] != 0xd8u8 { return Option.None }
+    let at: u64 = 2
+    while at + 3 < b.len() {
+        if b[at] != 0xffu8 { at += 1; continue }
+        let marker = b[at + 1]
+        if marker == 0xd8u8 || marker == 0xd9u8 || marker == 0x01u8 { at += 2; continue }
+        let len = (b[at + 2].to_u64() * 256u64 + b[at + 3].to_u64())
+        if len < 2 { return Option.None }
+        let is_sof = (marker >= 0xc0u8 && marker <= 0xc3u8)
+            || (marker >= 0xc5u8 && marker <= 0xc7u8)
+            || (marker >= 0xc9u8 && marker <= 0xcbu8)
+            || (marker >= 0xcdu8 && marker <= 0xcfu8)
+        if is_sof {
+            if at + 9 >= b.len() { return Option.None }
+            let h = b[at + 5].to_u32() * 256u32 + b[at + 6].to_u32()
+            let w = b[at + 7].to_u32() * 256u32 + b[at + 8].to_u32()
+            if w == 0 || h == 0 { return Option.None }
+            return Option.Some((w, h))
+        }
+        at += 2u64 + len
+    }
+    Option.None
+}
+
+
+/// Dimensions of a JPEG or PNG image read from its header.
+priv fn image_dims(b: [u8]) -> Option<(u32, u32)> {
+    if b.len() >= 24 && b[0] == 137u8 && b[1] == 80u8 && b[2] == 78u8 && b[3] == 71u8 {
+        let w = b[16].to_u32() * 16777216u32 + b[17].to_u32() * 65536u32 + b[18].to_u32() * 256u32 + b[19].to_u32()
+        let h = b[20].to_u32() * 16777216u32 + b[21].to_u32() * 65536u32 + b[22].to_u32() * 256u32 + b[23].to_u32()
+        if w > 0 && h > 0 { return Option.Some((w, h)) }
+    }
+    jpeg_dims(b)
+}
+
+/// Candidate roots of the bundled Omarchy background assets.
+priv fn omarchy_roots() -> Vec<str> needs { std.sys.Env } {
+    let roots: Vec<str> = []
+    let env_dir = match std.sys.Env.var("SO7O_MUSIC_OMARCHY_DIR") { .Some(v) => v, .None => std.sys.Env.var("EARL_OMARCHY_DIR") ?? "" }
+    if env_dir.len() > 0 { roots.push(env_dir) }
+    roots.push("apps/music-player-local/assets/omarchy")
+    roots.push("assets/omarchy")
+    let argv0 = match std.os.argv0_bytes() {
+        .Some(b) => b.into_str_lossy()
+        .None => ""
+    }
+    let slash: u64 = 0
+    let has_slash = false
+    for i in 0..argv0.len() {
+        if argv0.byte(i) == 47u8 { slash = i; has_slash = true }
+    }
+    if has_slash {
+        let dir = argv0[0..slash].clone()
+        roots.push("$dir/apps/music-player-local/assets/omarchy")
+        roots.push("$dir/assets/omarchy")
+        // macOS app bundle: Contents/MacOS/<exe> -> Contents/Resources/omarchy
+        roots.push("$dir/../Resources/omarchy")
+        roots.push("$dir/../Resources/assets/omarchy")
+    }
+    roots.push("omarchy")
+    roots
+}
+
+/// Folder holding a theme's bundled backgrounds (`assets/omarchy/<slug>/`).
+priv fn find_wallpaper_dir(slug: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if slug.len() == 0 { return "" }
+    for root in omarchy_roots() {
+        let d = "$root/$slug"
+        let st: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(d)?) } catch { std.sys.IoError { .. } => Option.None }
+        let is_dir = match st { .Some(s) => s.kind is std.sys.FileKind.Dir, .None => false }
+        if is_dir { return d }
+    }
+    ""
+}
+
+/// Legacy single-file wallpaper path (`assets/omarchy/<slug>.jpg`), kept as fallback.
+priv fn find_wallpaper(slug: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if slug.len() == 0 { return "" }
+    for root in omarchy_roots() {
+        let p = "$root/$slug.jpg"
+        if std.sys.Fs.exists(p) ?? false { return p }
+    }
+    ""
+}
+
+/// Loads every bundled Omarchy theme's background list (sorted stems) and the
+/// user's chosen background per theme from `bg-theme-<slug>.txt`.
+priv fn load_builtin_bgs() -> Vec<BuiltinBgSet> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<BuiltinBgSet> = []
+    for i in THEME_OMARCHY_START..(THEME_OMARCHY_START + THEME_OMARCHY_COUNT) {
+        let slug = theme_wallpaper_slug(i).clone()
+        if slug.len() == 0 { continue }
+        let stems: Vec<str> = []
+        let dir = find_wallpaper_dir(slug)
+        if dir.len() > 0 {
+            let entries: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => Option.None }
+            match entries {
+                .Some(list) => {
+                    for e in list {
+                        if e.hidden { continue }
+                        if e.name.ends_with(".jpg") {
+                            let stem = e.name[0..e.name.len() - 4].clone()
+                            if stem.len() > 0 { stems.push(stem) }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        stems.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+        let saved = load_theme_bg_sel(slug)
+        let sel: u64 = 0
+        for k in 0..stems.len() {
+            if stems[k] == saved { sel = k }
+        }
+        out.push(BuiltinBgSet { slug, stems: move stems, sel })
+    }
+    out
+}
+
+/// Uploads a decoded RGBA bitmap into the app window and returns its `ImageId`.
+priv fn upload_window_image(
+    mut r: ui.app.Runner<ui.app.Main, Msg>,
+    rgba: [u8],
+    w: u64,
+    h: u64,
+) -> ui.ImageId needs { ui.WindowHost } {
+    let got = ui.ImageId.none()
+    let _ = r.with_window(ui.app.MAIN, |mut win| {
+        got = win.upload_image(rgba, w, h)
+    })
+    got
+}
+
+
+/// Keeps the window backdrop in sync with the selected background: decodes the
+/// wallpaper (built-in asset, pulled theme background or user upload), tints it to
+/// the theme palette when "Adapt colours to theme" is on, and uploads it.
+priv fn sync_background(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: PlayerState)
+    needs { std.sys.Env, std.sys.Fs, ui.WindowHost }
+{
+    s.bg_key = bg_want_key(s)
+    let path = current_bg_path(s)
+    if path.len() == 0 {
+        s.bg_on = false
+        r.invalidate(ui.app.MAIN)
+        return
+    }
+    let bytes = read_file_bytes(path) ?? []
+    let dims = match image_dims(bytes.view_of()) {
+        .Some(d) => d
+        .None => { s.bg_on = false; r.invalidate(ui.app.MAIN); return }
+    }
+    let out: Vec<u8> = Vec.with_capacity(dims.0.to_u64() * dims.1.to_u64() * 4u64)
+    let decoded: Option<()> = try {
+        let _ = image.decode_into(bytes.view_of(), image.Caps.default(), mut out)?
+        Option.Some(())
+    } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => Option.None }
+    if decoded is .None || out.len() == 0 {
+        s.bg_on = false
+        r.invalidate(ui.app.MAIN)
+        return
+    }
+    if s.adapt_bg { adapt_pixels(mut out, current_palette(s)) }
+    let id = upload_window_image(mut r, out.view_of(), dims.0.to_u64(), dims.1.to_u64())
+    if dims.1 > 0u32 { s.bg_aspect = dims.0.to_f32() / dims.1.to_f32() }
+    if ui.ImageId.is_none(id) {
+        s.bg_on = false
+    } else {
+        s.bg_image = id
+        s.bg_on = true
+    }
+    r.invalidate(ui.app.MAIN)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, Audio, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        migrate_legacy_data()
+        let pulled_init = load_pulled_themes()
+        let saved_id = load_theme_id()
+        let initial_theme: u64 = if system_is_dark() {
+            match theme_index("blood-dark") { .Some(i) => i, .None => 0u64 }
+        } else {
+            match theme_index("blood-light") { .Some(i) => i, .None => 1u64 }
+        }
+        if saved_id.starts_with("pulled:") {
+            let slug = saved_id["pulled:".len()..].clone()
+            for k in 0..pulled_init.len() {
+                if pulled_init[k].slug == slug { initial_theme = THEME_COUNT + k }
+            }
+        } else {
+            match theme_index(saved_id) {
+                .Some(i) => { initial_theme = i }
+                .None => {}
+            }
+        }
+        let mut_state = PlayerState {
+            theme: initial_theme,
+            pulled: move pulled_init,
+            builtin_bgs: load_builtin_bgs(),
+            user_bgs: load_user_bgs(),
+            use_user_bg: load_use_user_bg(),
+            use_builtin_bg: load_use_builtin_bg(),
+            no_bg: load_no_bg(),
+            adapt_bg: load_adapt_bg(),
+            bg_opacity: load_bg_opacity(),
+            stats_plays: load_play_stats(),
+            playlists: load_playlists(),
+        }
+        let state = move mut_state
+        ensure_loved_playlist(mut state)
+        let h = Audio.create()
+        defer Audio.destroy(h)
+        state.h = h
+        Audio.volume(state.h, state.volume.to_f64())
+        let dir = startup_folder()
+        if dir.len() > 0 {
+            open_folder(mut state, dir)
+        } else {
+            let lib = load_library()
+            if lib.len() > 0 {
+                state.tracks = move lib
+                refresh(mut state)
+                state.status = "Loaded ${state.tracks.len()} tracks from the library cache."
+            }
+        }
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        while r.next(mut state, shell, draw, on) {
+            let want = bg_want_key(state)
+            if state.bg_dirty || want != state.bg_key {
+                state.bg_dirty = false
+                sync_background(mut r, mut state)
+            }
+        }
+        0u8
+    }
+}
+
+test "sidecar lrc path swaps the audio extension" {
+    assert sidecar_lrc_path("/Music/Artist/Song.mp3") == "/Music/Artist/Song.lrc"
+    assert sidecar_lrc_path("/Music/a.b/song.flac") == "/Music/a.b/song.lrc"
+    assert sidecar_lrc_path("noext") == "noext.lrc"
+}
+
+test "local path strips the local scheme" {
+    let t = music_player.Track { title: "T", path: "local:a.mp3", url: "local:/abs/a.mp3", lower: "t", local: true }
+    assert local_path(t) == "/abs/a.mp3"
+    let r = music_player.Track { title: "T", path: "p", url: "https://example", lower: "t" }
+    assert local_path(r) == ""
+}
+
+test "music_player.fmt_time formats minutes and seconds" {
+    assert music_player.fmt_time(0.0) == "0:00"
+    assert music_player.fmt_time(65.4) == "1:05"
+    assert music_player.fmt_time(3599.0) == "59:59"
+}
+
+test "refresh filters and sorts the local library" {
+    let tracks: Vec<music_player.Track> = []
+    tracks.push(music_player.Track { title: "Kokomo", path: "local:a", url: "local:/m/Kokomo.mp3", lower: "kokomo|beach boys|||", artist: "Beach Boys", local: true })
+    tracks.push(music_player.Track { title: "Paint It Black", path: "local:b", url: "local:/m/Paint.mp3", lower: "paint it black|rolling stones|||", artist: "Rolling Stones", local: true })
+    let pls: Vec<Playlist> = []
+    provide { std.sys.Clock.Fixed } {
+        let s = PlayerState { tracks: move tracks, visible: [], groups: [], playlists: move pls }
+        refresh(mut s)
+        assert s.visible.len() == 2
+        assert s.visible[0] == 0
+        let s2 = PlayerState { tracks: s.tracks, visible: [], groups: [], query: "paint" }
+        refresh(mut s2)
+        assert s2.visible.len() == 1 && s2.visible[0] == 1
+        let s3 = PlayerState { tracks: s2.tracks, visible: [], groups: [], nav: 2 }
+        refresh(mut s3)
+        assert s3.groups.len() == 2
+        assert s3.groups[0].key == "Beach Boys"
+    }
+}
+
+
+test "file_stem cleans upload filenames" {
+    assert file_stem("/tmp/My Photo.png") == "My-Photo"
+    assert file_stem("song.jpg") == "song"
+    assert file_stem("/a/b/.hidden") == "hidden"
+    assert file_stem("/a/b/") == "background"
+}
+
+test "pulled theme resolution helpers pick the right tab" {
+    let s = PlayerState {}
+    assert tab_for_theme(s, 0u64) == 0u64
+    assert tab_for_theme(s, THEME_CURATED_START) == 1u64
+    assert tab_for_theme(s, THEME_OMARCHY_START) == 2u64
+    assert tab_for_theme(s, THEME_COUNT) == 3u64
+    assert theme_total(s) == THEME_COUNT
+}
+
+
+test "edited lyrics rebuild LRC keeping timestamps" {
+    let lines = music_player.parse_lrc("[00:01.00] old line\n[00:05.00] second\n", true)
+    let edits: Vec<str> = []
+    edits.push("new line")
+    edits.push("")
+    edits.push("extra")
+    let out = build_edited_lrc(edits.view_of(), lines.view_of())
+    assert out.contains("[00:01.00] new line")
+    assert !out.contains("old line")
+    assert !out.contains("\n\n")
+    let back = music_player.parse_lrc(out, true)
+    assert back.len() == 2
+    assert back[0].text == "new line"
+    assert back[1].start_ms == 9000
+    assert back[1].text == "extra"
+}
