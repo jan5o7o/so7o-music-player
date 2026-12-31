@@ -8,6 +8,8 @@ edited in the app.
 
 By [Jan So7o](https://jan.so7o.dev).
 
+![So7o Music — themes, wallpaper, now playing and synced lyrics](assets/screenshot.png)
+
 > This repository is the public release mirror of the player. It contains only
 > the macOS app (`apps/music-player-local`) and the shared media/lyrics/cache
 > core it needs (`apps/music-player-core`).
