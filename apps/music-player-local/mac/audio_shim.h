@@ -28,4 +28,6 @@ double blood_audio_level(int64_t h);
 int64_t blood_menubar_create(void);
 void blood_menubar_destroy(int64_t h);
 int32_t blood_menubar_take_event(int64_t h);
+int32_t blood_menubar_place_window(int64_t h, double width, double height);
+int32_t blood_menubar_center_window(int64_t h, double width, double height);
 #endif

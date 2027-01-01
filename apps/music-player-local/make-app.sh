@@ -6,22 +6,32 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
 DIST="$SCRIPT_DIR/dist"
-VERSION="0.2.0"
+VERSION="0.2.1"
 BUILD="1"
 BIN_NAME="So7o Music"
 
 # Two release variants share one app; they differ only in the bundled whisper model:
 #   standard  — base.en q5_1 (~60 MB): fast, small download
-#   better    — small.en q5_1 (~190 MB): noticeably better lyric transcription
+#   bigger    — small.en q5_1 (~190 MB): noticeably better lyric transcription
 VARIANT="${SO7O_VARIANT:-standard}"
 case "$VARIANT" in
   standard|base) VARIANT="standard"; MODEL_DEFAULT="ggml-base.en-q5_1.bin"; VARIANT_LABEL="Standard"; SUFFIX=""; ARTIFACT_SUFFIX="" ;;
-  better|lyrics|small) VARIANT="better"; MODEL_DEFAULT="ggml-small.en-q5_1.bin"; VARIANT_LABEL="Better Lyrics"; SUFFIX=" (Better Lyrics)"; ARTIFACT_SUFFIX="-BetterLyrics" ;;
-  *) echo "unknown SO7O_VARIANT '$VARIANT' (use standard or better)" >&2; exit 1 ;;
+  bigger|biglyrics|better|lyrics|small) VARIANT="bigger"; MODEL_DEFAULT="ggml-small.en-q5_1.bin"; VARIANT_LABEL="Bigger Lyrics Model"; SUFFIX=" (Bigger Lyrics Model)"; ARTIFACT_SUFFIX="-BiggerLyricsModel" ;;
+  *) echo "unknown SO7O_VARIANT '$VARIANT' (use standard or bigger)" >&2; exit 1 ;;
 esac
 APP="$DIST/So7o Music$SUFFIX.app"
 DMG="$DIST/So7o-Music-$VERSION$ARTIFACT_SUFFIX.dmg"
 ZIP="$DIST/So7o-Music-$VERSION$ARTIFACT_SUFFIX.zip"
+
+# Keep the About view, package manifest and packaging version in sync.
+if ! grep -q "version: \"$VERSION\"" "$SCRIPT_DIR/package.blood"; then
+  echo "version mismatch: package.blood does not say $VERSION" >&2
+  exit 1
+fi
+if ! grep -q "app_version: str = \"$VERSION\"" "$SCRIPT_DIR/src/main.blood"; then
+  echo "version mismatch: src/main.blood app_version fallback does not say $VERSION" >&2
+  exit 1
+fi
 
 export PATH="$HOME/.blood/bin:$PATH"
 

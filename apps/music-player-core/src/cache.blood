@@ -39,7 +39,7 @@ pub fn cache_file() -> str needs { std.sys.Env } {
 }
 
 priv fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } {
-    let _: Option<bsqlite.Outcome> = try { Option.Some(db.exec("CREATE TABLE IF NOT EXISTS lyrics(path TEXT PRIMARY KEY, lrc TEXT, synced INTEGER, source TEXT)")?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let _: Option<bsqlite.Outcome> = try { Option.Some(db.exec("CREATE TABLE IF NOT EXISTS lyrics(path TEXT PRIMARY KEY, lrc TEXT, synced INTEGER, source TEXT)")?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
 }
 
 pub fn cache_get(path: str) -> Option<CacheRow> needs { std.sys.Fs, std.sys.Env } {
@@ -47,12 +47,12 @@ pub fn cache_get(path: str) -> Option<CacheRow> needs { std.sys.Fs, std.sys.Env 
     if file.len() == 0 { return Option.None }
     let d = db_dir()
     let _: Option<()> = try { std.sys.Fs.make_dir_all(d)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
-    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_rw(file)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_rw(file)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     let .Some(db) = opened else { return Option.None }
     let mut_db = move db
     defer bsqlite.Database.close(move mut_db)
     ensure_schema(mut mut_db)
-    let got: Option<bsqlite.RowSet> = try { Option.Some(mut_db.query_params("SELECT lrc, synced, source FROM lyrics WHERE path = ?", [.Text(std.bytes.of_str(path))])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let got: Option<bsqlite.RowSet> = try { Option.Some(mut_db.query_params("SELECT lrc, synced, source FROM lyrics WHERE path = ?", [.Text(std.bytes.of_str(path))])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     let .Some(rs) = got else { return Option.None }
     if rs.len() == 0 { return Option.None }
     let lrc = match rs.cell(0, 0) { .Some(v) => v.as_str() ?? "", .None => "" }
@@ -66,7 +66,7 @@ pub fn cache_put(path: str, lrc: str, synced: bool, source: str) needs { std.sys
     if file.len() == 0 { return }
     let d = db_dir()
     let _: Option<()> = try { std.sys.Fs.make_dir_all(d)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
-    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_rw(file)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_rw(file)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     let .Some(db) = opened else { return }
     let mut_db = move db
     defer bsqlite.Database.close(move mut_db)
@@ -77,7 +77,7 @@ pub fn cache_put(path: str, lrc: str, synced: bool, source: str) needs { std.sys
         bsqlite.OwnedVal.Text(std.bytes.of_str(lrc)),
         bsqlite.OwnedVal.Int(synced_i),
         bsqlite.OwnedVal.Text(std.bytes.of_str(source)),
-    ])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    ])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
 }
 
 /// Every track path that has usable cached lyrics (non-empty LRC). Used by the
@@ -88,12 +88,12 @@ pub fn cache_lyric_paths() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     if file.len() == 0 { return out }
     let d = db_dir()
     let _: Option<()> = try { std.sys.Fs.make_dir_all(d)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
-    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_rw(file)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_rw(file)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     let .Some(db) = opened else { return out }
     let mut_db = move db
     defer bsqlite.Database.close(move mut_db)
     ensure_schema(mut mut_db)
-    let got: Option<bsqlite.RowSet> = try { Option.Some(mut_db.query_params("SELECT path FROM lyrics WHERE lrc != ''", [])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let got: Option<bsqlite.RowSet> = try { Option.Some(mut_db.query_params("SELECT path FROM lyrics WHERE lrc != ''", [])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     let .Some(rs) = got else { return out }
     for r in 0..rs.len() {
         let p = match rs.cell(r, 0) { .Some(v) => v.as_str() ?? "", .None => "" }

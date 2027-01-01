@@ -40,7 +40,7 @@ Third-party material bundled with or derived by the app:
   LLVM Exceptions, https://llvm.org). License text:
   `Contents/Resources/licenses/libomp-LICENSE.txt`.
 - **Whisper models** — `ggml-base.en-q5_1.bin` (Standard release) and
-  `ggml-small.en-q5_1.bin` (Better Lyrics release) are converted OpenAI Whisper
+  `ggml-small.en-q5_1.bin` (Bigger Lyrics Model build) are converted OpenAI Whisper
   weights obtained from https://huggingface.co/ggerganov/whisper.cpp (OpenAI
   Whisper MIT License). License text:
   `apps/music-player-local/assets/licenses/whisper-model-LICENSE.txt`.

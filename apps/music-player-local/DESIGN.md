@@ -19,7 +19,7 @@ panes, tuned by a Wallpaper opacity slider. No decorative gradients, no dashboar
 | Region | Size | Contents |
 |---|---|---|
 | Root | window frame | 34 pt top inset for the full-size-content macOS titlebar; 1 pt border hairlines between panes; backdrop image cover-fitted preserving its aspect ratio and clipped |
-| Sidebar | 232 pt fixed, `panel` surface; auto-collapsed below 940 pt viewport width with a PanelLeft toggle in every view header; when opened in compact mode it is an opaque 233 pt overlay drawer over the content with a click-to-close scrim (does not reflow content) | brand row, Open folder (full-width outline button), Library nav (Songs/Recent/Albums/Artists), separator, Playlists header + inline create form + list (Loved default), separator, Theme/Settings/About rows, folder path + Rescan |
+| Sidebar | 232 pt fixed, `panel` surface; auto-collapsed below 940 pt viewport width with a PanelLeft toggle in every view header; when opened in compact mode it is an opaque 233 pt overlay drawer over the content with a click-to-close scrim (does not reflow content) | brand row, Open folder (full-width outline button), Library nav (Songs/Recent/Albums/Artists), separator, Playlists header + inline create form + list (Liked Songs default), separator, Theme/Settings/About rows, folder path + Rescan |
 | Center | fill, `bg` surface | header (title, count, optional back, optional Delete, Play all), tools (search input + sort segments + order + shuffle; sort hidden on Recent), optional inline add-to-playlist bar, list, status line |
 | Right | 336 pt fixed, `panel` surface | Now playing (76 pt art tile + meta, seek slider, times, transport, volume) or empty state; separator; Lyrics pane (header with source badge + refresh, body states, lyrics window) |
 
@@ -130,7 +130,7 @@ ellipsis); the current lyric line is measured with `measure_text` and wrapped ma
   counts: tracks, folders, playlists, cached lyrics, themes), Scanned folders (folder glyph,
   path, track count, Rescan current button) and Storage (library DB, lyrics cache, app data
   total with sizes and paths, backgrounds/pulled counts). Header has Done.
-- **About view**: brand card (40 pt music-2 glyph, name, tagline, description), Maker &
+- **About view**: brand card (40 pt cassette-tape glyph, name, tagline, description), Maker &
   source card (external-link rows to jan.so7o.dev and github.com/jan5o7o/so7o-music-player)
   and Tech & libraries card (external-link rows for Blood, Lucide, BloodUI; info rows for
   AVFoundation, whisper.cpp + ffmpeg, SQLite, hc-watchtower). Sidebar footer has Theme,
@@ -155,10 +155,11 @@ ellipsis); the current lyric line is measured with `measure_text` and wrapped ma
 - **Empty view**: "No collections match the search." / "No tracks match the search."
 - **Lyrics**: idle ("Play a song to see its lyrics." + how auto-transcription works) →
   transcribing (spinning arc + "Transcribing lyrics…" + local whisper hint) → synced lines
-  (current line wrapped with sung words accent-bold, neighbours muted, far lines faint) or
+  (current line wrapped, sung words on a solid accent pill in accent-fg bold, neighbours muted,
+  far lines faint) or
   error/empty with "Transcribe with whisper" retry.
-- **Nothing playing**: music glyph + "Nothing playing" + "Pick a track from the list to
-  begin." in the now-playing slot.
+- **Nothing playing**: thin-stroke cassette-tape face (28 pt, faint) + "Nothing playing" +
+  "Pick a track from the list to begin." in the now-playing slot.
 - **Status line**: last action/result (folder opened, playlist created/added/removed, etc.)
   in faint text at the bottom of the center pane.
 
@@ -171,7 +172,7 @@ frame clock; no entrance choreography. Selection/nav changes are instant.
 
 Lucide stroke icons (ISC, `icons/LICENSE`), 24×24 viewBox, stroke-width 2, round caps:
 `play`, `pause`, `skip-back`, `skip-forward`, `shuffle`, `repeat`, `folder-open`,
-`search`, `music-2`, `volume-1`, `volume-2`, `volume-x`, `mic`, `captions`, `list-music`,
+`search`, `cassette-tape`, `volume-1`, `volume-2`, `volume-x`, `mic`, `captions`, `list-music`,
 `library`, `disc-3`, `users`, `plus`, `x`, `trash-2`, `sun`, `moon`, `arrow-up`,
 `arrow-down`, `check`, `refresh-cw`, `audio-lines`, `chevron-left`, `chevron-right`,
 `palette`. `tools/gen_icons.py` flattens paths/arcs/circles/rects into `[f32]` polyline

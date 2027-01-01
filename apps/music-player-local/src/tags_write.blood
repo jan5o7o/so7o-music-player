@@ -1,0 +1,265 @@
+/// Local tag writing for the Song Info editor.
+///
+/// MP3: replaces the leading ID3v2 tag with an ID3v2.4 tag (UTF-8 text frames),
+/// keeping the audio bytes untouched. FLAC: rewrites only the VORBIS_COMMENT
+/// metadata block, preserving other metadata blocks and audio frames.
+/// Other formats (.m4a, .wav) are not rewritten — the caller updates the library
+/// index only. Every write is atomic; audio files are never deleted.
+namespace music_player_local
+
+/// Editable tag fields shared by the Song info editor, DB update and tag writer.
+pub struct TagFields {
+    pub title: str
+    pub artist: str
+    pub album: str
+    pub genre: str
+    pub year: str
+    pub track: str
+    pub disc: str
+}
+
+/// Returns "MP3", "FLAC", "M4A", "WAV" or "Audio" from the file extension.
+pub fn file_format_label(path: str) -> str {
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".mp3") { return "MP3" }
+    if low.ends_with(".flac") { return "FLAC" }
+    if low.ends_with(".m4a") { return "M4A" }
+    if low.ends_with(".wav") { return "WAV" }
+    "Audio"
+}
+
+/// Writes the given tag fields to `path`. Returns:
+///   1  tag file rewritten (MP3 / FLAC)
+///   0  format does not support tag writing here (library index only)
+///  -1  read/write failure (nothing changed)
+pub fn write_tags_to_file(path: str, f: TagFields) -> i32 needs { std.sys.Fs } {
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".mp3") {
+        if write_mp3_tags(path, f) { return 1i32 }
+        return -1i32
+    }
+    if low.ends_with(".flac") {
+        if write_flac_tags(path, f) { return 1i32 }
+        return -1i32
+    }
+    0i32
+}
+
+priv fn read_whole_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if path.len() == 0 { return Option.None }
+    let st: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(s) = st else { return Option.None }
+    if s.len == 0u64 || s.len > 268_435_456u64 { return Option.None }
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(fd) = fd_opt else { return Option.None }
+    let out = std.bytes.Bytes.with_capacity(s.len)
+    let at = 0u64
+    let ok = true
+    while at < s.len {
+        let want = s.len - at
+        let chunk = std.bytes.Bytes.with_capacity(want)
+        let got: Option<u64> = try { Option.Some(std.sys.Fs.read_at(fd, at, want, mut chunk)?) } catch { std.sys.IoError { .. } => Option.None }
+        match got {
+            .Some(n) => {
+                if n == 0u64 { ok = false; break }
+                out.push_bytes(chunk.view_of())
+                at += n
+            }
+            .None => { ok = false; break }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok { return Option.None }
+    Option.Some(out.view_of().to_vec())
+}
+
+priv fn write_all_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let res: Option<()> = try { std.sys.Fs.write_atomic(path, bytes)?; Option.Some(()) } catch { std.sys.IoError { .. } => Option.None }
+    match res { .Some(_) => true, .None => false }
+}
+
+// --- MP3 / ID3v2.4 -------------------------------------------------------------
+
+priv fn push_synchsafe(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte(((n >> 21u64) & 0x7Fu64).to_u8())
+    out.push_byte(((n >> 14u64) & 0x7Fu64).to_u8())
+    out.push_byte(((n >> 7u64) & 0x7Fu64).to_u8())
+    out.push_byte((n & 0x7Fu64).to_u8())
+}
+
+priv fn id3_text_frame(mut out: std.bytes.Bytes, id: str, value: str) {
+    if value.len() == 0 { return }
+    out.push_str(id)
+    push_synchsafe(mut out, 1u64 + value.len())
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(3u8) // UTF-8 (ID3v2.4)
+    out.push_str(value)
+}
+
+/// Pure builder for the ID3v2.4 tag prefix (exposed for tests).
+pub fn id3v2_tag_bytes(f: TagFields) -> Vec<u8> {
+    let frames = std.bytes.Bytes.with_capacity(128u64)
+    id3_text_frame(mut frames, "TIT2", f.title)
+    id3_text_frame(mut frames, "TPE1", f.artist)
+    id3_text_frame(mut frames, "TALB", f.album)
+    id3_text_frame(mut frames, "TCON", f.genre)
+    id3_text_frame(mut frames, "TYER", f.year)
+    id3_text_frame(mut frames, "TRCK", f.track)
+    id3_text_frame(mut frames, "TPOS", f.disc)
+    let out = std.bytes.Bytes.with_capacity(10u64 + frames.len())
+    out.push_str("ID3")
+    out.push_byte(4u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    push_synchsafe(mut out, frames.len())
+    out.push_bytes(frames.view_of())
+    out.into_vec()
+}
+
+priv fn write_mp3_tags(path: str, f: TagFields) -> bool needs { std.sys.Fs } {
+    let data_opt = read_whole_file(path)
+    let .Some(data) = data_opt else { return false }
+    let src = data.view_of()
+    if src.len() < 4 { return false }
+    let audio_start = 0u64
+    if src.len() >= 10 && src[0] == 73u8 && src[1] == 68u8 && src[2] == 51u8 {
+        let size = ((src[6].to_u64() & 127u64) << 21u64)
+            | ((src[7].to_u64() & 127u64) << 14u64)
+            | ((src[8].to_u64() & 127u64) << 7u64)
+            | (src[9].to_u64() & 127u64)
+        let total = 10u64 + size
+        audio_start = if total < src.len() { total } else { src.len() }
+    }
+    let tag = id3v2_tag_bytes(f)
+    let out = std.bytes.Bytes.with_capacity(tag.len() + (src.len() - audio_start))
+    out.push_bytes(tag.view_of())
+    out.push_bytes(src[audio_start..])
+    write_all_atomic(path, out.view_of())
+}
+
+// --- FLAC / Vorbis comments ----------------------------------------------------
+
+priv fn flac_managed_key(key: str) -> bool {
+    let k = std.text.upper(key)
+    k == "TITLE" || k == "ARTIST" || k == "ALBUM" || k == "GENRE" || k == "DATE"
+        || k == "TRACKNUMBER" || k == "DISCNUMBER"
+}
+
+priv fn flac_add_comment(mut entries: Vec<str>, key: str, value: str) {
+    if value.len() == 0 { return }
+    entries.push("$key=$value")
+}
+
+priv fn write_flac_tags(path: str, f: TagFields) -> bool needs { std.sys.Fs } {
+    let data_opt = read_whole_file(path)
+    let .Some(data) = data_opt else { return false }
+    let src = data.view_of()
+    if src.len() < 8 || src[0] != 102u8 || src[1] != 76u8 || src[2] != 97u8 || src[3] != 67u8 { return false }
+    let starts: Vec<u64> = []
+    let lens: Vec<u64> = []
+    let types: Vec<u64> = []
+    let off = 4u64
+    let last = false
+    let audio_at = src.len()
+    while off + 4u64 <= src.len() {
+        let b0 = src[off]
+        let is_last = (b0 & 0x80u8) != 0u8
+        let kind = (b0 & 0x7Fu8).to_u64()
+        let blen = (src[off + 1u64].to_u64() << 16u64)
+            | (src[off + 2u64].to_u64() << 8u64)
+            | src[off + 3u64].to_u64()
+        if off + 4u64 + blen > src.len() { return false }
+        starts.push(off + 4u64)
+        lens.push(blen)
+        types.push(kind)
+        off += 4u64 + blen
+        if is_last { audio_at = off; last = true; break }
+    }
+    if !last { return false }
+    // Preserve non-managed comments from any existing VORBIS_COMMENT block.
+    let extras: Vec<str> = []
+    for i in 0..types.len() {
+        if types[i] != 4u64 { continue }
+        let base = starts[i]
+        let end = base + lens[i]
+        if end < base + 8u64 { continue }
+        let vlen = std.bytes.load_u32_le(src, base).to_u64()
+        let mutpos = base + 4u64 + vlen
+        if mutpos + 4u64 > end { continue }
+        let cnt = std.bytes.load_u32_le(src, mutpos).to_u64()
+        mutpos += 4u64
+        for _ in 0..cnt {
+            if mutpos + 4u64 > end { break }
+            let clen = std.bytes.load_u32_le(src, mutpos).to_u64()
+            mutpos += 4u64
+            if mutpos + clen > end { break }
+            let sl = src[mutpos..mutpos + clen]
+            mutpos += clen
+            let txt: Option<str> = try { Option.Some(std.bytes.to_str(sl)?) } catch { std.Malformed { .. } => Option.None }
+            match txt {
+                .Some(t) => {
+                    let eq = std.bytes.find_byte(std.bytes.of_str(t), 0u64, t.len(), 61u8)
+                    if eq > 0u64 && eq < t.len() {
+                        let key = t[0..eq].clone()
+                        if !flac_managed_key(key) { extras.push(t.clone()) }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let entries: Vec<str> = []
+    flac_add_comment(mut entries, "TITLE", f.title)
+    flac_add_comment(mut entries, "ARTIST", f.artist)
+    flac_add_comment(mut entries, "ALBUM", f.album)
+    flac_add_comment(mut entries, "GENRE", f.genre)
+    flac_add_comment(mut entries, "DATE", f.year)
+    flac_add_comment(mut entries, "TRACKNUMBER", f.track)
+    flac_add_comment(mut entries, "DISCNUMBER", f.disc)
+    for e in extras { entries.push(e.clone()) }
+    let vc = std.bytes.Bytes.with_capacity(64u64)
+    let vendor = "So7o Music"
+    vc.push_u32_le(vendor.len().to_u32())
+    vc.push_str(vendor)
+    vc.push_u32_le(entries.len().to_u32())
+    for e in entries {
+        vc.push_u32_le(e.len().to_u32())
+        vc.push_str(e)
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len() + vc.len())
+    out.push_str("fLaC")
+    for i in 0..types.len() {
+        if types[i] == 4u64 || types[i] == 1u64 { continue }
+        let blen = lens[i]
+        out.push_byte(types[i].to_u8())
+        out.push_byte(((blen >> 16u64) & 255u64).to_u8())
+        out.push_byte(((blen >> 8u64) & 255u64).to_u8())
+        out.push_byte((blen & 255u64).to_u8())
+        out.push_bytes(src[starts[i]..starts[i] + blen])
+    }
+    let vlen2 = vc.len()
+    out.push_byte(0x84u8) // last block + VORBIS_COMMENT
+    out.push_byte(((vlen2 >> 16u64) & 255u64).to_u8())
+    out.push_byte(((vlen2 >> 8u64) & 255u64).to_u8())
+    out.push_byte((vlen2 & 255u64).to_u8())
+    out.push_bytes(vc.view_of())
+    out.push_bytes(src[audio_at..])
+    write_all_atomic(path, out.view_of())
+}
+
+test "id3v2 tag bytes parse back through the core tag reader" {
+    let tag = id3v2_tag_bytes(TagFields { title: "Song", artist: "Artist", album: "Album", genre: "Rock", year: "2024", track: "3", disc: "2" })
+    match music_player.parse_head(tag.view_of(), false) {
+        music_player.HeadInfo.Tags(t) => {
+            assert t.title == "Song"
+            assert t.artist == "Artist"
+            assert t.album == "Album"
+            assert t.genre == "Rock"
+            assert t.year == "2024"
+            assert t.track == "3"
+            assert t.disc == "2"
+        }
+        _ => assert false
+    }
+}

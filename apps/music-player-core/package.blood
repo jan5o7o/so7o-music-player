@@ -6,6 +6,6 @@ Package {
     src: "src"
     caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Scheduler]
     deps: [
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
     ]
 }

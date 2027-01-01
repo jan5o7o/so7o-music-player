@@ -1,6 +1,6 @@
 # So7o Music (`apps/music-player-local`)
 
-A purely local macOS music player written in Blood 0.0.25. Open one folder of
+A purely local macOS music player written in Blood 0.0.30. Open one folder of
 `mp3` / `flac` / `m4a` / `wav` files and play it: no server, no locker, no accounts, no
 network. Synced lyrics come from a sidecar `.lrc`, the local SQLite cache, or an
 automatic whisper.cpp transcription started the first time a track plays without cached
@@ -40,6 +40,8 @@ current row toggles pause.
   tracks — tracks from earlier folders stay indexed, and playlists keep pointing to and
   playing their actual files after switching folders. Missing files are reported inline
   instead of failing silently. The last folder is remembered and reopened on launch.
+- **Song info** — the info icon on every track row (full and compact lists) opens a centered modal with the file name, path, format, size, a **Locate in Finder** button, and editable tag fields (Title, Artist, Album, Genre, Year, Track #, Disc #). Save writes tags to the file for **MP3** (ID3v2.4, UTF-8) and **FLAC** (Vorbis comments) with atomic writes, and updates the library index for every format (M4A/WAV update library info only). Audio files are never deleted.
+- **Duplicate handling**: duplicate copies are hidden from song lists automatically by default using a read-only content fingerprint (file size + first 8 KiB / last 4 KiB hash; metadata fallback). Nothing is ever deleted — audio files and library rows stay on disk. Settings → Library has a **Show duplicate songs** toggle plus a duplicate count, and the Library header has a duplicate button with count; hidden duplicates are excluded from Songs, Recent, Albums and Artists lists (playlists stay explicit).
 - **Collections**: Albums and Artists are derived from tags; search and sort work across
   songs and inside opened collections.
 - **Saved playlists** persisted in `~/.config/so7o-music/playlists.txt`: create in
@@ -53,14 +55,19 @@ current row toggles pause.
   result is cached; the lyrics pane shows an inline "Transcribing lyrics…" status and the
   row shows a spinner, with no modal. A refresh button in the lyrics header forces a
   re-transcription. Repeated identical segments from whisper loops are capped at three.
-- **Word-by-word lyrics**: enhanced LRC `<mm:ss.xx>` word timings highlight sung words in
-  the accent colour (bold) on the current line; the current line is wrapped to the pane
-  width, neighbours are dimmed, and the window follows the active line.
+- **Word-by-word lyrics**: enhanced LRC `<mm:ss.xx>` word timings highlight the sung words
+  of the current line on a solid accent pill with accent-foreground bold text; the current
+  line is 17 pt and wrapped to the pane width, neighbours are dimmed, and the window
+  follows the active line.
 - **Edit lyrics**: the pencil button in the Lyrics header opens a line editor for the
   current track (one field per line with its timestamp, **+ Line**, **Save**, **Cancel**).
   Saving rebuilds an LRC with the preserved/new line timestamps, stores it in the lyrics
   cache with source `edited`, re-interpolates word timing, and updates the display; empty
   lines are dropped. Works when the track has no lyrics yet (starts with one empty line).
+- **Liked Songs**: default hearted-tracks playlist (legacy "Loved" migrates automatically), protected from deletion. Playback stats count a play only after more than one minute actually listened. **Settings → Reset** is a two-step checklist to clear Playback stats, Lyrics cache, Songs & library, Playlists, Themes, Wallpapers & backgrounds, or Everything without touching audio files.
+- **Audio visualization**: semi-transparent borderless strip at the bottom of the now-playing/lyrics pane (no box, label or tooltip); click cycles the enabled types, hovering shows prev/next buttons on the right. 24 types: Wave, Bars, Pulse, VU meter + 20 experimental (Radial halo, Mirror waveform, Ferrofluid blobs, Cymatic rings, Wireframe terrain, Neon tunnel, Starfield vortex, Alien horizons, Lissajous knots, Raymarched fractal, CRT VHS glitch, Cassette deck, Weather diorama, Kinetic typography, Paper-cut parallax, LED matrix chase, Spectrogram, Voronoi glass, Vector laser, Stem-split stage). Settings → Now playing has Show toggle, opacity slider (default 25%), Random visualization on song change, and a two-column enable/disable checklist (All / Core / None; Core 4 default).
+- **Compact view + menu bar**: hide to the menu bar with the brand chevron; left-clicking the menu-bar note toggles the compact window (hidden → 400 pt single-pane window anchored below the icon like a dropdown; visible → hides it). Tabs: Now Playing, Playlists, Library, Theme, Settings, About; Full view returns to the three-pane layout; right-click gives Show Compact View / Show Full View / Hide Window / Quit.
+- **Random theme / wallpaper on song change**: checkboxes in the Themes and Wallpaper tabs.
 - **Playback**: AVFoundation via `mac/audio_shim.m`; play/pause, previous/next, shuffle,
   seek and volume sliders; auto-advance when a track finishes.
 - **Fully offline (macOS 26+, arm64)**: the release bundle is self-contained — whisper.cpp (`whisper-cli` + its
@@ -68,7 +75,7 @@ current row toggles pause.
   `models`, `licenses`) and audio is converted with macOS `/usr/bin/afconvert`, so automatic
   lyric transcription works with no Homebrew, no network and no install dependencies. Two
   release variants ship from the same source: **Standard** (bundled `ggml-base.en-q5_1`,
-  ~60 MB) and **Better Lyrics** (bundled `ggml-small.en-q5_1`, ~190 MB, noticeably more
+  ~60 MB) and **Bigger Lyrics Model** (bundled `ggml-small.en-q5_1`, ~190 MB, noticeably more
   accurate on music). (Marketplace `Pull` needs macOS Command Line Tools for
   `curl`/`git`/`sips`.)
 - **Themes**: 46 built-in palettes — the player's own **Blood Dark**, **Blood Dark Red**
@@ -154,11 +161,11 @@ STT needs `ffmpeg` and `whisper-cli` on `/opt/homebrew/bin` and a model in
 (`ggml-base.en-q5_1.bin`, `ggml-small.en-q5_1.bin`, `ggml-large-v3-turbo-q5_0.bin`).
 Without a model the lyrics pane reports it inline; playback still works.
 Two release variants are produced from the same source by model:
-**Standard** bundles `ggml-base.en-q5_1.bin` (60 MB) and **Better Lyrics** bundles
+**Standard** bundles `ggml-base.en-q5_1.bin` (60 MB) and **Bigger Lyrics Model** bundles
 `ggml-small.en-q5_1.bin` (190 MB, much better lyric accuracy on music).
 `SO7O_MUSIC_STT_MODEL` overrides the model at runtime and the whisper job derives the
 matching DTW preset from the model filename (`base.en`, `small.en`, `large.v3.turbo`, …)
-for word-level timings. `make-app.sh` accepts `SO7O_VARIANT=standard|better` (or
+for word-level timings. `make-app.sh` accepts `SO7O_VARIANT=standard|bigger` (or
 `SO7O_MODEL_NAME=…`) and `make-all.sh` builds both variants.
 
 ## Source layout
@@ -235,15 +242,15 @@ page), `git clone --depth 1` (theme repo) and `sips` (background downscaling) on
 apps/music-player-local/make-all.sh
 ```
 
-Builds both release variants (each runs `make-app.sh`):
+Builds both binaries attached to one release (each runs `make-app.sh`):
 
-| Variant | Bundled model | Artifacts (`dist/`) |
+| Build | Bundled model | Artifacts (`dist/`) |
 |---|---|---|
-| Standard (`SO7O_VARIANT=standard`) | `ggml-base.en-q5_1.bin` (~60 MB) | `So7o Music.app`, `So7o-Music-0.1.0.dmg`, `So7o-Music-0.1.0.zip` |
-| Better Lyrics (`SO7O_VARIANT=better`) | `ggml-small.en-q5_1.bin` (~190 MB) | `So7o Music (Better Lyrics).app`, `So7o-Music-0.1.0-BetterLyrics.dmg`, `So7o-Music-0.1.0-BetterLyrics.zip` |
+| Standard (`SO7O_VARIANT=standard`) | `ggml-base.en-q5_1.bin` (~60 MB) | `So7o Music.app`, `So7o-Music-0.2.1.dmg`, `So7o-Music-0.2.1.zip` |
+| Bigger Lyrics Model (`SO7O_VARIANT=bigger`) | `ggml-small.en-q5_1.bin` (~190 MB) | `So7o Music (Bigger Lyrics Model).app`, `So7o-Music-0.2.1-BiggerLyricsModel.dmg`, `So7o-Music-0.2.1-BiggerLyricsModel.zip` |
 
-To build one variant: `apps/music-player-local/make-app.sh` (Standard) or
-`SO7O_VARIANT=better apps/music-player-local/make-app.sh`; `SO7O_MODEL_NAME=…` overrides
+To build one binary: `apps/music-player-local/make-app.sh` (Standard) or
+`SO7O_VARIANT=bigger apps/music-player-local/make-app.sh`; `SO7O_MODEL_NAME=…` overrides
 the model file. The build machine needs macOS 26 on Apple silicon, Xcode Command Line
 Tools, Homebrew `whisper-cpp`, `ggml`, `libomp`, `librsvg` and `python3` (override with
 `SO7O_WHISPER_CLI` / `SO7O_LIBWHISPER` / `SO7O_LIBGGML` / `SO7O_LIBGGML_BASE` /
@@ -258,8 +265,14 @@ The bundle carries the release binary (`Contents/MacOS/So7o Music`), the generat
 (`Contents/Resources/bin/whisper-cli` + dylibs, `Contents/Resources/models/<variant model>`,
 with their licenses under `Contents/Resources/licenses/`), the Lucide license and copies of
 `README.md`, `DESIGN.md` and `PRODUCT.md`. It is ad-hoc signed (`codesign --force --deep --sign -`); on another Mac
-Gatekeeper may ask for right-click → **Open** on first launch (no Developer ID/notarisation
-here).
+Gatekeeper blocks first launch (no Developer ID/notarisation here): open **System Settings →
+Privacy & Security**, scroll to **Security**, click **Open Anyway** for the blocked
+*"So7o Music"* entry, authenticate and confirm; or clear the flag with
+`xattr -dr com.apple.quarantine "/Applications/So7o Music.app"`. The public README's Install
+section carries the full step-by-step (and the Files & Folders note: the app only reads
+folders picked with Open folder). Public screenshots live in `tools/public/`
+(`screenshot.png` full view, `screenshot-compact.png`, `screenshot-themes.png`,
+`screenshot-settings.png`) and are copied to `assets/` by `publish-public.sh`.
 
 The app itself needs no install dependencies: the release bundle includes the whisper engine,
 dylibs and model, and uses macOS `afconvert` to decode audio for STT. (macOS Command Line
@@ -304,9 +317,16 @@ The script rsyncs `apps/music-player-local` (without `dist/`) and
 `git init` / `gh repo create jan5o7o/so7o-music-player --public ...` commands for a new
 checkout (or commit/push steps for an existing one). The export strips the private
 locker/HTTP core client and runs a leak guard before writing the tree. Public release
-binaries belong in GitHub Releases, built with `make-all.sh`:
-`v0.1.0` (Standard: `ggml-base.en-q5_1`) and `v0.1.0-better-lyrics` (Better Lyrics:
-`ggml-small.en-q5_1`).
+binaries belong on one GitHub Release per version, built with `make-all.sh`: both the
+Standard (`ggml-base.en-q5_1`) and Bigger Lyrics Model (`ggml-small.en-q5_1`) DMG/ZIP
+are attached to the same release tag.
+
+## Future considerations
+
+Metadata lookup services (MusicBrainz, AcoustID/Chromaprint, iTunes Search, Deezer,
+Discogs) were evaluated but are **not implemented**. See
+[`METADATA-LOOKUP.md`](METADATA-LOOKUP.md) for the comparison, limits, keys, guardrails
+and recommendation; the app stays offline-first and local song-info editing comes first.
 
 ## Known limits
 

@@ -16,6 +16,7 @@ pub struct Track {
     pub disc: str = ""
     pub added_at: i64 = 0
     pub local: bool = false
+    pub fingerprint: str = ""
 }
 
 pub struct Group { pub key: str, pub count: u64 }

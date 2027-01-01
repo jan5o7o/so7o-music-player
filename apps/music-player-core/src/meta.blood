@@ -221,6 +221,12 @@ priv fn id3v2_frame_kind(id: [u8; 4]) -> u8 {
         || (id[0] == B_T && id[1] == B_D && id[2] == B_R && id[3] == 0u8) {
         return 4
     }
+    if id[0] == 84u8 && id[1] == 82u8 && id[2] == 67u8 && id[3] == 75u8 {
+        return 5
+    }
+    if id[0] == 84u8 && id[1] == 80u8 && id[2] == 79u8 && id[3] == 83u8 {
+        return 6
+    }
     255
 }
 

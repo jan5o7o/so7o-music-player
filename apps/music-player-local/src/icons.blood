@@ -3,7 +3,7 @@
 /// Flattened polylines: per polyline, point count then x,y pairs in the 24x24 viewbox.
 namespace music_player_local
 
-pub const ICON_COUNT: u64 = 45u64
+pub const ICON_COUNT: u64 = 46u64
 
 priv const ICON_ARROW_DOWN: [f32; 12] = [2.0, 12.0, 5.0, 12.0, 19.0, 3.0, 19.0, 12.0, 12.0, 19.0, 5.0, 12.0]
 
@@ -12,6 +12,8 @@ priv const ICON_ARROW_UP: [f32; 12] = [3.0, 5.0, 12.0, 12.0, 5.0, 19.0, 12.0, 2.
 priv const ICON_AUDIO_LINES: [f32; 30] = [2.0, 2.0, 10.0, 2.0, 13.0, 2.0, 6.0, 6.0, 6.0, 17.0, 2.0, 10.0, 3.0, 10.0, 21.0, 2.0, 14.0, 8.0, 14.0, 15.0, 2.0, 18.0, 5.0, 18.0, 18.0, 2.0, 22.0, 10.0, 22.0, 13.0]
 
 priv const ICON_CAPTIONS: [f32; 79] = [29.0, 19.0, 5.0, 19.52, 5.07, 20.0, 5.27, 20.41, 5.59, 20.73, 6.0, 20.93, 6.48, 21.0, 7.0, 21.0, 17.0, 20.93, 17.52, 20.73, 18.0, 20.41, 18.41, 20.0, 18.73, 19.52, 18.93, 19.0, 19.0, 5.0, 19.0, 4.48, 18.93, 4.0, 18.73, 3.59, 18.41, 3.27, 18.0, 3.07, 17.52, 3.0, 17.0, 3.0, 7.0, 3.07, 6.48, 3.27, 6.0, 3.59, 5.59, 4.0, 5.27, 4.48, 5.07, 5.0, 5.0, 19.0, 5.0, 2.0, 7.0, 15.0, 11.0, 15.0, 2.0, 15.0, 15.0, 17.0, 15.0, 2.0, 7.0, 11.0, 9.0, 11.0, 2.0, 13.0, 11.0, 17.0, 11.0]
+
+priv const ICON_CASSETTE_TAPE: [f32; 265] = [29.0, 20.0, 4.0, 20.52, 4.07, 21.0, 4.27, 21.41, 4.59, 21.73, 5.0, 21.93, 5.48, 22.0, 6.0, 22.0, 18.0, 21.93, 18.52, 21.73, 19.0, 21.41, 19.41, 21.0, 19.73, 20.52, 19.93, 20.0, 20.0, 4.0, 20.0, 3.48, 19.93, 3.0, 19.73, 2.59, 19.41, 2.27, 19.0, 2.07, 18.52, 2.0, 18.0, 2.0, 6.0, 2.07, 5.48, 2.27, 5.0, 2.59, 4.59, 3.0, 4.27, 3.48, 4.07, 4.0, 4.0, 20.0, 4.0, 33.0, 10.0, 10.0, 9.96, 10.39, 9.85, 10.77, 9.66, 11.11, 9.41, 11.41, 9.11, 11.66, 8.77, 11.85, 8.39, 11.96, 8.0, 12.0, 7.61, 11.96, 7.23, 11.85, 6.89, 11.66, 6.59, 11.41, 6.34, 11.11, 6.15, 10.77, 6.04, 10.39, 6.0, 10.0, 6.04, 9.61, 6.15, 9.23, 6.34, 8.89, 6.59, 8.59, 6.89, 8.34, 7.23, 8.15, 7.61, 8.04, 8.0, 8.0, 8.39, 8.04, 8.77, 8.15, 9.11, 8.34, 9.41, 8.59, 9.66, 8.89, 9.85, 9.23, 9.96, 9.61, 10.0, 10.0, 33.0, 18.0, 10.0, 17.96, 10.39, 17.85, 10.77, 17.66, 11.11, 17.41, 11.41, 17.11, 11.66, 16.77, 11.85, 16.39, 11.96, 16.0, 12.0, 15.61, 11.96, 15.23, 11.85, 14.89, 11.66, 14.59, 11.41, 14.34, 11.11, 14.15, 10.77, 14.04, 10.39, 14.0, 10.0, 14.04, 9.61, 14.15, 9.23, 14.34, 8.89, 14.59, 8.59, 14.89, 8.34, 15.23, 8.15, 15.61, 8.04, 16.0, 8.0, 16.39, 8.04, 16.77, 8.15, 17.11, 8.34, 17.41, 8.59, 17.66, 8.89, 17.85, 9.23, 17.96, 9.61, 18.0, 10.0, 2.0, 10.0, 10.0, 14.0, 10.0, 15.0, 13.5, 14.5, 16.0, 14.5, 16.2, 14.51, 16.39, 14.55, 16.57, 14.61, 16.75, 14.7, 16.91, 14.81, 17.06, 14.94, 17.19, 15.09, 17.3, 15.25, 17.39, 15.43, 17.45, 15.61, 17.49, 15.8, 17.5, 16.0, 18.0, 19.5, 15.0, 10.5, 14.5, 8.0, 14.5, 7.8, 14.51, 7.61, 14.55, 7.43, 14.61, 7.25, 14.7, 7.09, 14.81, 6.94, 14.94, 6.81, 15.09, 6.7, 15.25, 6.61, 15.43, 6.55, 15.61, 6.51, 15.8, 6.5, 16.0, 6.0, 19.5, 2.0, 10.0, 17.5, 14.0, 17.5]
 
 priv const ICON_CHECK: [f32; 7] = [3.0, 20.0, 6.0, 9.0, 17.0, 4.0, 12.0]
 
@@ -102,6 +104,7 @@ pub fn has_icon(name: str) -> bool {
         "arrow-up" => true
         "audio-lines" => true
         "captions" => true
+        "cassette-tape" => true
         "check" => true
         "chevron-down" => true
         "chevron-left" => true
@@ -154,6 +157,10 @@ pub fn paint_icon(mut c: ui.canvas.Ctx, name: str, size: f32, ink: ui.Color) {
         "arrow-up" => paint_data(mut c, ICON_ARROW_UP, size, ink)
         "audio-lines" => paint_data(mut c, ICON_AUDIO_LINES, size, ink)
         "captions" => paint_data(mut c, ICON_CAPTIONS, size, ink)
+        "cassette-tape" => {
+            let sw = if size < 24.0 { 0.9 } else { 1.35 }
+            paint_data_w(mut c, ICON_CASSETTE_TAPE, size, ink, sw)
+        }
         "check" => paint_data(mut c, ICON_CHECK, size, ink)
         "chevron-down" => paint_data(mut c, ICON_CHEVRON_DOWN, size, ink)
         "chevron-left" => paint_data(mut c, ICON_CHEVRON_LEFT, size, ink)
@@ -215,7 +222,18 @@ pub fn paint_spinner(mut c: ui.canvas.Ctx, size: f32, ink: ui.Color) {
 
 priv fn paint_data(mut c: ui.canvas.Ctx, data: [f32], size: f32, ink: ui.Color) {
     let k = size / 24.0
-    let w = std.num.max(1.15, 2.0 * k)
+    paint_strokes(mut c, data, size, ink, std.num.max(1.15, 2.0 * k))
+}
+
+/// Paints a polyline icon with an explicit 24-grid stroke `sw` (no floor, so
+/// brand marks can stay hairline at small sizes).
+priv fn paint_data_w(mut c: ui.canvas.Ctx, data: [f32], size: f32, ink: ui.Color, sw: f32) {
+    let k = size / 24.0
+    paint_strokes(mut c, data, size, ink, std.num.max(0.7, sw * k))
+}
+
+priv fn paint_strokes(mut c: ui.canvas.Ctx, data: [f32], size: f32, ink: ui.Color, w: f32) {
+    let k = size / 24.0
     let st = ui.canvas.StrokeStyle { width: w, ink, caps: ui.CAP_ROUND }
     let i: u64 = 0
     let n = data.len()

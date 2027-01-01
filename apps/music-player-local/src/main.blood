@@ -30,6 +30,8 @@ extern service Menubar {
     fn create() -> i64 = "blood_menubar_create"
     fn destroy(h: i64) = "blood_menubar_destroy"
     fn take_event(h: i64) -> i32 = "blood_menubar_take_event"
+    fn place_window(handle: i64, ww: f64, hh: f64) -> i32 = "blood_menubar_place_window"
+    fn center_window(handle: i64, ww: f64, hh: f64) -> i32 = "blood_menubar_center_window"
 }
 
 @derive(Eq, Show)
@@ -100,6 +102,12 @@ enum Msg {
     AddToClose
     RemoveFromPlaylist(u64)
     RetryLyrics
+    ToggleShowDupes
+    OpenInfo(u64)
+    CloseInfo
+    InfoField(u64, str)
+    SaveInfo
+    LocateInfo
     ToggleRandTheme
     ToggleRandWallpaper
     ToggleResetCat(u64)
@@ -112,7 +120,14 @@ enum Msg {
     HideToMenuBar
     MenuBarTick
     ToggleVizOn
+    SetVizOpacity(f32)
     CycleVizKind
+    CycleVizPrev
+    CycleVizNext
+    VizHover(bool)
+    ToggleVizKindEnabled(u64)
+    SetVizEnabledPreset(u64)
+    ToggleVizRandom
 }
 
 struct ViewPos {
@@ -238,12 +253,38 @@ struct PlayerState {
     menubar_hidden: bool = false
     menubar_handle: i64 = 0
     window_compact_applied: bool = false
+    anchor_window_pending: bool = false
+    full_place_pending: bool = false
+    // release metadata (read from Contents/Resources/release-variant.txt when bundled)
+    app_version: str = "0.2.1"
+    variant_label: str = ""
+    // dedup: hide duplicate copies in library lists by default
+    show_dupes: bool = false
+    duplicate_count: u64 = 0
+    // song info modal
+    info_open: bool = false
+    info_idx: u64 = 0
+    info_title: str = ""
+    info_artist: str = ""
+    info_album: str = ""
+    info_genre: str = ""
+    info_year: str = ""
+    info_track: str = ""
+    info_disc: str = ""
+    info_status: str = ""
+    info_format: str = ""
+    info_size: u64 = 0
     // audio visualization (0 wave, 1 bars, 2 pulse, 3 VU meter)
     viz_on: bool = false
     viz_kind: u64 = 1
+    viz_opacity: f32 = 0.25
+    viz_enabled: u64 = 15u64
+    viz_rand: bool = false
     viz_bands: Vec<f32> = []
+    viz_hist: Vec<f32> = []
     viz_level: f32 = 0.0
     viz_phase: f32 = 0.0
+    viz_hover: bool = false
 }
 
 /// How many track rows are rendered in one slice of the custom scrolling list, how
@@ -540,6 +581,15 @@ priv fn rand_pick(n: u64) -> u64 {
 /// If enabled in Themes / Wallpaper, switches to a random theme and/or random
 /// background for the active theme whenever a new track starts playing.
 priv fn randomize_on_track_change(mut s: PlayerState) needs { std.sys.Env, std.sys.Fs } {
+    if s.viz_rand && s.viz_on {
+        let pick = viz_pick_random_enabled(s, s.viz_kind)
+        if pick != s.viz_kind {
+            s.viz_kind = pick
+            save_num_flag("viz-kind.txt", pick)
+            s.viz_phase = 0.0
+            s.viz_hist = []
+        }
+    }
     if s.rand_theme {
         let total = theme_total(s)
         if total > 1u64 {
@@ -1002,9 +1052,87 @@ priv fn next_index(s: PlayerState, forward: bool) -> u64 needs { std.sys.Random 
     s.visible[pos]
 }
 
+/// Normalized identity used to hide duplicate copies in song lists: title + artist +
+/// album, lower-cased and trimmed; untitled rows fall back to their file name.
+priv fn dedup_key(t: music_player.Track) -> str {
+    if t.fingerprint.len() > 0 { return "fp:${t.fingerprint}" }
+    let title = std.text.lower(t.title.trim())
+    if title.len() == 0 {
+        return "file:${std.text.lower(path_leaf(local_path(t)).trim())}"
+    }
+    let artist = std.text.lower(t.artist.trim())
+    let album = std.text.lower(t.album.trim())
+    "$title|$artist|$album"
+}
+
+/// True when copy `a` is the preferred copy to keep over copy `b`: prefer a path
+/// inside the currently opened folder, then the shorter path, then alphabetical.
+priv fn dup_prefer(s: PlayerState, a: u64, b: u64) -> bool {
+    let pa = local_path(s.tracks[a])
+    let pb = local_path(s.tracks[b])
+    let fa = s.folder.len() > 0 && pa.starts_with(s.folder)
+    let fb = s.folder.len() > 0 && pb.starts_with(s.folder)
+    if fa != fb { return fa }
+    if pa.len() != pb.len() { return pa.len() < pb.len() }
+    pa < pb
+}
+
+/// Map from dedup key to the index of the preferred copy in `s.tracks`.
+priv fn dedup_best_map(s: PlayerState) -> std.Map<str, u64> {
+    let map = std.Map.with_capacity<str, u64>(s.tracks.len())
+    for i in 0..s.tracks.len() {
+        let k = dedup_key(s.tracks[i])
+        match map.lookup(k.clone()) {
+            .Some(j) => if dup_prefer(s, i, j) { map.insert(k, i) }
+            .None => map.insert(k, i)
+        }
+    }
+    map
+}
+
+/// Filters an index list to the preferred copy of each duplicate group.
+priv fn dedup_indices(s: PlayerState, idx: [u64]) -> Vec<u64> {
+    let map = dedup_best_map(s)
+    let out = Vec.with_capacity<u64>(idx.len())
+    for i in idx {
+        let k = dedup_key(s.tracks[i])
+        match map.lookup(k) {
+            .Some(best) => if best == i { out.push(i) }
+            .None => out.push(i)
+        }
+    }
+    out
+}
+
+/// Number of duplicate copies in the current library (0 when tracks is empty).
+priv fn dedup_duplicate_count(s: PlayerState) -> u64 {
+    if s.tracks.len() == 0 { return 0u64 }
+    let map = dedup_best_map(s)
+    s.tracks.len() - map.len()
+}
+
+/// Groups over an explicit index list (same shape as core `groups_for`).
+priv fn groups_for_indices(s: PlayerState, idx: [u64], mode: u64) -> Vec<music_player.Group> {
+    let counts = std.Map.with_capacity<str, u64>(idx.len())
+    for i in idx {
+        let k = music_player.group_key(s.tracks[i], mode)
+        let n = counts.lookup(k) ?? 0
+        counts.insert(k, n + 1)
+    }
+    let keys = counts.keys()
+    keys.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    let out = Vec.with_capacity<music_player.Group>(keys.len())
+    for k in keys {
+        let n = counts.get(k) ?? 0
+        out.push(music_player.Group { key: k.clone(), count: n })
+    }
+    out
+}
+
 /// Recomputes the list shown in the center pane for the active view, search and sort.
 priv fn refresh(mut s: PlayerState) needs { std.sys.Clock } {
     s.recent_heads = []
+    s.duplicate_count = dedup_duplicate_count(s)
     if s.playlist_open {
         s.groups = []
         let out: Vec<u64> = []
@@ -1026,7 +1154,8 @@ priv fn refresh(mut s: PlayerState) needs { std.sys.Clock } {
     }
     if s.nav == 3 {
         s.groups = []
-        let idx = music_player.matching(s.tracks.view_of(), s.query, 0, "")
+        let matched = music_player.matching(s.tracks.view_of(), s.query, 0, "")
+        let idx = if !s.show_dupes { dedup_indices(s, matched.view_of()) } else { matched }
         let sorted = sort_visible(s, idx, s.recent_sort, s.recent_asc)
         s.visible = move sorted
         if s.recent_sort == 3u64 {
@@ -1049,7 +1178,8 @@ priv fn refresh(mut s: PlayerState) needs { std.sys.Clock } {
     }
     if s.nav == 0 {
         s.groups = []
-        let idx = music_player.matching(s.tracks.view_of(), s.query, 0, "")
+        let matched = music_player.matching(s.tracks.view_of(), s.query, 0, "")
+        let idx = if !s.show_dupes { dedup_indices(s, matched.view_of()) } else { matched }
         let sorted = sort_visible(s, idx, s.sort_kind, s.asc)
         s.visible = move sorted
         clamp_list_top(mut s)
@@ -1058,7 +1188,8 @@ priv fn refresh(mut s: PlayerState) needs { std.sys.Clock } {
     let mode: u64 = if s.nav == 1 { 2 } else { 1 }
     if s.drill_kind != 0 {
         s.groups = []
-        let idx = music_player.matching(s.tracks.view_of(), s.query, mode, s.drill_key)
+        let matched = music_player.matching(s.tracks.view_of(), s.query, mode, s.drill_key)
+        let idx = if !s.show_dupes { dedup_indices(s, matched.view_of()) } else { matched }
         if s.nav == 1 {
             // Album view: original release order by default, or an explicit Title/Plays/Loved sort.
             let sorted = sort_visible(s, idx, s.album_sort, s.asc)
@@ -1071,8 +1202,46 @@ priv fn refresh(mut s: PlayerState) needs { std.sys.Clock } {
         return
     }
     s.visible = []
-    s.groups = music_player.groups_for(s.tracks.view_of(), s.query, mode)
+    let matched = music_player.matching(s.tracks.view_of(), s.query, 0, "")
+    let idx = if !s.show_dupes { dedup_indices(s, matched.view_of()) } else { matched }
+    s.groups = groups_for_indices(s, idx.view_of(), mode)
     s.list_top = 0u64
+}
+
+/// Content fingerprint for duplicate detection: file size + FNV-1a over the first
+/// 8 KiB and the last 4 KiB. Only reads; never modifies any file.
+@overflow(wrap)
+priv fn file_fingerprint(path: str) -> str needs { std.sys.Fs } {
+    if path.len() == 0 { return "" }
+    let st: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(s) = st else { return "" }
+    if s.len == 0u64 { return "" }
+    let head = music_player.read_head(path, 8_192u64)
+    let tail: Option<Vec<u8>> = if s.len > 8_192u64 {
+        let fd: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?) } catch { std.sys.IoError { .. } => Option.None }
+        match fd {
+            .Some(f) => {
+                let got: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read_exact_at(f, s.len - 4_096u64, 4_096u64)?) } catch { std.sys.IoError { .. } => Option.None }
+                std.sys.Fs.close_quiet(move f)
+                got
+            }
+            .None => Option.None
+        }
+    } else { Option.None }
+    let h: u64 = 1469598103934665603u64 ^ s.len
+    match head {
+        .Some(hb) => {
+            for b in hb.view_of() { h = (h ^ b.to_u64()) * 1099511628211u64 }
+        }
+        .None => {}
+    }
+    match tail {
+        .Some(tb) => {
+            for b in tb { h = (h ^ b.to_u64()) * 1099511628211u64 }
+        }
+        .None => {}
+    }
+    "${s.len}-$h"
 }
 
 /// Opens a folder: scans audio files, reads tags, loads saved playlists and cached-lyric keys.
@@ -1084,6 +1253,10 @@ priv fn scan_into_library(dir: str) -> Vec<music_player.Track>
     let mut_tracks = music_player.scan_folder(dir)
     if mut_tracks.len() == 0 { return mut_tracks }
     music_player.load_local_tags(mut mut_tracks)
+    for i in 0..mut_tracks.len() {
+        let p = local_path(mut_tracks[i])
+        if p.len() > 0 { mut_tracks[i].fingerprint = file_fingerprint(p) }
+    }
     save_folder(dir, mut_tracks.view_of())
     mut_tracks
 }
@@ -1294,6 +1467,9 @@ priv fn track_row(
                 v.describe_image("Lyrics available")
             }
         })
+        // Song info button.
+        row_icon(mut v, "info", "info", "Song info", t, t.faint, .OpenInfo(track_idx))
+        tip_on(mut v, "Song info — view or edit tags")
         // Row action: add-to-playlist or remove-from-playlist.
         if in_playlist {
             row_icon(mut v, "rm", "x", "Remove from playlist", t, t.faint, .RemoveFromPlaylist(track_idx))
@@ -1622,7 +1798,7 @@ priv fn draw_sidebar(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme, opaque: b
     v.col("side", ui.Box { style: panel_st, w: .Fixed { pt: 232.0 }, h: .Fill, gap: 6.0 }) { mut v =>
         // Brand
         v.row("brand", ui.Box { align: .Center, gap: 5.0, h: .Hug, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
-            icon(mut v, "logo", "music-2", 18.0, t.accent)
+            icon(mut v, "logo", "cassette-tape", 18.0, t.accent)
             v.text("name", "So7o Music", v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.text) }))
             v.space()
             badge(mut v, "local", "LOCAL", t.panel, t.muted, t.border)
@@ -2096,6 +2272,13 @@ priv fn draw_settings(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
                 kv_row(mut v, "lib_playlists", "Playlists", "${s.playlists.len()}", t)
                 kv_row(mut v, "lib_lyrics", "Lyrics cached", "${s.stats_lyric_count}", t)
                 kv_row(mut v, "lib_themes", "Themes", "${THEME_COUNT} built-in  ·  ${s.pulled.len()} pulled", t)
+                v.row("lib_dup_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    checkbox(mut v, "show_dupes", "Show duplicate songs", s.show_dupes, t, .ToggleShowDupes)
+                    tip_on(mut v, "Show every duplicate copy in song lists; off removes duplicates from the listings only (files are never touched)")
+                }
+                if s.duplicate_count > 0u64 {
+                    v.text_box("lib_dup_hint", "${s.duplicate_count} duplicate track${if s.duplicate_count == 1 { "" } else { "s" }} found${if s.show_dupes { " · shown in lists" } else { " · hidden from song lists" }}", .Fill, .Hug, hint_st)
+                }
             }
             let card2 = panel_style(mut v, t, tr, ca)
             v.col("set_folders", ui.Box { style: card2, w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
@@ -2207,8 +2390,43 @@ priv fn draw_settings(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
             v.col("set_viz", ui.Box { style: card_v, w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
                 v.text("viz_h", "Now playing", head_st)
                 checkbox(mut v, "viz_check", "Show audio visualization", s.viz_on, t, .ToggleVizOn)
-                tip_on(mut v, "Show a live audio visualization at the bottom of the now-playing pane")
-                v.text_box("viz_hint", "Current: ${viz_kind_label(s.viz_kind)} — click the visualization to cycle Wave, Bars, Pulse, VU meter and None. Turn it back on here.", .Fill, .Hug, hint_st)
+                tip_on(mut v, "Show or hide the audio visualization in the now-playing pane")
+                v.row("viz_op_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text_box("viz_op_l", "Visualization opacity", .Fixed { pt: 150.0 }, .Hug, hint_st)
+                    slider(mut v, "viz_op_slider", "Visualization opacity", s.viz_opacity,
+                        ui.kit.SliderSpec { min: 0.0, max: 1.0, width: 180.0 }, t, |f| .SetVizOpacity(f))
+                    v.text_box("viz_op_v", "${(s.viz_opacity * 100.0).to_u64()}%", .Fill, .Hug, v.style(ui.Style {
+                        font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Right),
+                        color: .Some(t.muted),
+                        text_trim: .Cap,
+                    }))
+                    tip_on(mut v, "Opacity of the visualization over the background")
+                }
+                checkbox(mut v, "viz_rand", "Random visualization on song change", s.viz_rand, t, .ToggleVizRandom)
+                tip_on(mut v, "Pick a random enabled visualization whenever a new song starts (while the visualization is shown)")
+                v.row("viz_cycle_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    v.text_box("viz_cycle_l", "Cycle visualizations (${viz_enabled_count(s)} of 24)", .Fill, .Hug, v.style(ui.Style {
+                        font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Left),
+                        color: .Some(t.text),
+                        text_trim: .Cap,
+                    }))
+                    button_sized(mut v, "viz_pre_all", "All", .Ghost, .Sm, t, .SetVizEnabledPreset(2))
+                    button_sized(mut v, "viz_pre_core", "Core", .Ghost, .Sm, t, .SetVizEnabledPreset(1))
+                    button_sized(mut v, "viz_pre_none", "None", .Ghost, .Sm, t, .SetVizEnabledPreset(0))
+                }
+                for r in 0..12u64 {
+                    let kl = r * 2u64
+                    let kr = kl + 1u64
+                    v.row("viz_opt_$r", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+                        v.col("c1", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                            checkbox(mut v, "vck_$kl", VIZ_LABELS[kl].clone(), viz_enabled(s, kl), t, .ToggleVizKindEnabled(kl))
+                        })
+                        v.col("c2", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                            checkbox(mut v, "vck_$kr", VIZ_LABELS[kr].clone(), viz_enabled(s, kr), t, .ToggleVizKindEnabled(kr))
+                        })
+                    })
+                }
+                v.text_box("viz_hint", "Current: ${viz_kind_label(s.viz_kind)} — click the visualization in the now-playing pane to cycle the enabled types. Hide it with the checkbox above.", .Fill, .Hug, hint_st)
             }
             draw_reset_card(mut v, s, t, tr, ca)
         }
@@ -2380,8 +2598,24 @@ priv fn apply_reset_categories(mut s: PlayerState, bits: u64) needs { Audio, std
         rm_file_quiet(last_folder_file())
         delete_flag("random-theme.txt")
         delete_flag("random-wallpaper.txt")
+        delete_flag("viz.txt")
+        delete_flag("viz-kind.txt")
+        delete_flag("viz-opacity.txt")
+        delete_flag("viz-enabled.txt")
+        delete_flag("viz-rand.txt")
+        delete_flag("show-dupes.txt")
+        s.show_dupes = false
+        s.duplicate_count = 0u64
         s.rand_theme = false
         s.rand_wallpaper = false
+        s.viz_on = false
+        s.viz_kind = 1u64
+        s.viz_opacity = 0.25
+        s.viz_enabled = 15u64
+        s.viz_rand = false
+        s.viz_bands = []
+        s.viz_hist = []
+        s.viz_level = 0.0
         s.status = "All app data reset. Choose a folder to start fresh."
     } else {
         let names = ""
@@ -2462,7 +2696,7 @@ priv fn draw_about(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
             sidebar_toggle(mut v, s, t)
             v.col("about_titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                 v.text("about_title", "About", v.style(ui.Style { font: ui.Font.sized(if s.compact_mode { 18.0 } else { 22.0 }, ui.FACE_SEMIBOLD), color: .Some(t.text) }))
-                v.text("about_sub", "So7o Music  ·  version 0.2.0  ·  local edition", sub_st)
+                v.text("about_sub", "So7o Music  ·  version ${s.app_version}  ·  local edition", sub_st)
             }
             if !s.compact_mode {
                 button_icon(mut v, "about_done", "Done", "check", .Outline, t, .ClosePanel)
@@ -2472,7 +2706,7 @@ priv fn draw_about(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
             let card0 = panel_style(mut v, t, tr, ca)
             v.col("about_brand", ui.Box { style: card0, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                 v.row("brand_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
-                    icon(mut v, "logo", "music-2", 40.0, t.accent)
+                    icon(mut v, "logo", "cassette-tape", 40.0, t.accent)
                     v.col("brand_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                         v.text("name", "So7o Music", title_st)
                         v.text("tag", "A purely local music player for macOS", sub_st)
@@ -2491,9 +2725,10 @@ priv fn draw_about(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
             let card2 = panel_style(mut v, t, tr, ca)
             v.col("about_tech", ui.Box { style: card2, w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                 v.text("tech_h", "Tech & libraries", head_st)
-                link_row(mut v, "tech_blood", "Blood 0.0.25", "Language, std and native ui.app window runtime  ·  blood-lang.org", t, "https://blood-lang.org")
+                link_row(mut v, "tech_blood", "Blood 0.0.30", "Language, std and native ui.app window runtime  ·  blood-lang.org", t, "https://blood-lang.org")
                 info_row(mut v, "tech_av", "AVFoundation", "Audio playback through a small Objective-C shim", t)
-                info_row(mut v, "tech_stt", "whisper.cpp + afconvert", "Bundled whisper-cli + ggml model; macOS afconvert decodes audio", t)
+                let stt_detail = if s.variant_label.len() > 0 { "Bundled whisper-cli + ggml model (${s.variant_label}); macOS afconvert decodes audio" } else { "Bundled whisper-cli + ggml model; macOS afconvert decodes audio" }
+                info_row(mut v, "tech_stt", "whisper.cpp + afconvert", stt_detail, t)
                 info_row(mut v, "tech_db", "SQLite", "Library index and lyrics cache (pure-Blood bsqlite)", t)
                 link_row(mut v, "tech_lucide", "Lucide", "Stroke icon set (ISC)  ·  lucide.dev", t, "https://lucide.dev")
                 link_row(mut v, "tech_ui", "BloodUI", "Component vocabulary and tokens  ·  blood-ui.com", t, "https://blood-ui.com")
@@ -2532,17 +2767,21 @@ priv fn draw_center(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
         let range_start = std.num.min(s.list_top, s.visible.len())
         let range_end = std.num.min(range_start + TRACK_WINDOW_ROWS, s.visible.len())
         let shown_txt: str = if s.visible.len() > 0 { "${range_start + 1}-${range_end}" } else { "0" }
-        let count_line: str = if (s.nav == 1 || s.nav == 2) && !s.playlist_open && s.drill_kind == 0 {
+        let base_count: str = if (s.nav == 1 || s.nav == 2) && !s.playlist_open && s.drill_kind == 0 {
             "${s.groups.len()} collection${if s.groups.len() == 1 { "" } else { "s" }}"
         } else if s.nav == 3 && !s.playlist_open {
             "${s.visible.len()} tracks, newest first  ·  showing $shown_txt"
         } else {
             "${s.visible.len()} of ${s.tracks.len()} tracks  ·  showing $shown_txt"
         }
+        let dup_txt: str = if !s.playlist_open && s.duplicate_count > 0u64 {
+            if s.show_dupes { "  ·  duplicates shown" } else { "  ·  ${s.duplicate_count} duplicate${if s.duplicate_count == 1 { "" } else { "s" }} hidden" }
+        } else { "" }
+        let count_line: str = "$base_count$dup_txt"
         v.row("head", ui.Box { align: .End, gap: 10.0, h: .Hug }) { mut v =>
             sidebar_toggle(mut v, s, t)
             if can_go_back(s) {
-                button_icon(mut v, "back", "Back", "chevron-left", .Outline, t, .Back)
+                icon_button(mut v, "back", "chevron-left", "Back", .Outline, t, .Back)
                 tip_on(mut v, "Back to the previous list")
             }
             v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
@@ -2553,8 +2792,12 @@ priv fn draw_center(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
                 icon_button(mut v, "pl_del", "trash-2", "Delete playlist", .Ghost, t, .DeletePlaylist)
                 tip_on(mut v, "Delete this playlist")
             }
+            if !s.playlist_open && s.duplicate_count > 0u64 {
+                icon_button(mut v, "dupes_btn", "database", if s.show_dupes { "Hide duplicate songs" } else { "Show duplicate songs" }, .Outline, t, .ToggleShowDupes)
+                tip_on(mut v, if s.show_dupes { "Duplicates shown — click to hide ${s.duplicate_count} duplicate copy${if s.duplicate_count == 1 { "" } else { "ies" }}" } else { "${s.duplicate_count} duplicate${if s.duplicate_count == 1 { "" } else { "s" }} hidden — click to show duplicates" })
+            }
             if s.visible.len() > 0 {
-                button_icon(mut v, "play_all", "Play all", "play", .Secondary, t, .PlayAll)
+                icon_button(mut v, "play_all", "play", "Play all", .Secondary, t, .PlayAll)
                 tip_on(mut v, "Play all songs in this list")
             }
         }
@@ -2912,11 +3155,11 @@ priv fn draw_now_playing(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
 /// accent bold and remaining words in text semibold (word-by-word karaoke highlight).
 priv fn draw_current_line(mut v: ui.View<Msg>, line: music_player.LyricLine, ms: u64, t: AppTheme) {
     let cur_st = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
-    let sung_st = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_BOLD), color: .Some(t.text) })
+    let sung_st = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_BOLD), color: .Some(t.accent_fg) })
     let sung_bg_st = v.style(ui.Style {
-        bg: .Some(t.accent_soft)
-        radius: 4.0
-        pad: ui.Insets { left: 2.0, top: 0.0, right: 2.0, bottom: 0.0 }
+        bg: .Some(t.accent)
+        radius: 5.0
+        pad: ui.Insets { left: 3.0, top: 1.0, right: 3.0, bottom: 1.0 }
     })
     let words = line.words
     if words.len() == 0 {
@@ -3059,29 +3302,114 @@ priv fn draw_lyrics(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
     }
 }
 
+priv const VIZ_LABELS: [str; 24] = [
+    "Wave", "Bars", "Pulse", "VU meter",
+    "Radial halo", "Mirror waveform", "Ferrofluid blobs", "Cymatic rings",
+    "Wireframe terrain", "Neon tunnel", "Starfield vortex", "Alien horizons",
+    "Lissajous knots", "Raymarched fractal", "CRT VHS glitch", "Cassette deck",
+    "Weather diorama", "Kinetic typography", "Paper-cut parallax", "LED matrix chase",
+    "Spectrogram", "Voronoi glass", "Vector laser", "Stem-split stage",
+]
+
+priv fn viz_enabled(s: PlayerState, k: u64) -> bool {
+    k < 24u64 && (s.viz_enabled & (1u64 << k)) != 0u64
+}
+
+priv fn viz_enabled_count(s: PlayerState) -> u64 {
+    let c = 0u64
+    for k in 0..24u64 {
+        if viz_enabled(s, k) { c += 1u64 }
+    }
+    c
+}
+
+/// Next enabled type in cycle order; stays on `cur` when none are enabled.
+priv fn viz_next_enabled(s: PlayerState, cur: u64) -> u64 {
+    if viz_enabled_count(s) == 0u64 { return cur }
+    for d in 1..=24u64 {
+        let k = (cur + d) % 24u64
+        if viz_enabled(s, k) { return k }
+    }
+    cur
+}
+
+/// Previous enabled type in cycle order.
+priv fn viz_prev_enabled(s: PlayerState, cur: u64) -> u64 {
+    if viz_enabled_count(s) == 0u64 { return cur }
+    for d in 1..=24u64 {
+        let k = (cur + 24u64 - d) % 24u64
+        if viz_enabled(s, k) { return k }
+    }
+    cur
+}
+
+/// Random enabled type (different from `cur` when more than one is enabled).
+priv fn viz_pick_random_enabled(s: PlayerState, cur: u64) -> u64 {
+    let total = viz_enabled_count(s)
+    if total == 0u64 { return cur }
+    let has_cur = viz_enabled(s, cur)
+    if total == 1u64 { return viz_next_enabled(s, cur) }
+    let choices = if has_cur { total - 1u64 } else { total }
+    let target = rand_pick(choices)
+    let n = 0u64
+    for k in 0..24u64 {
+        if viz_enabled(s, k) && !(has_cur && k == cur) {
+            if n == target { return k }
+            n += 1u64
+        }
+    }
+    cur
+}
+
 priv fn viz_kind_label(k: u64) -> str {
-    match k {
-        0 => "Wave",
-        1 => "Bars",
-        2 => "Pulse",
-        3 => "VU meter",
-        _ => "None"
+    if k < 24u64 { VIZ_LABELS[k].clone() } else { "None" }
+}
+
+/// Reads a spectrum/level sample by index, wrapping around the 8 bands.
+priv fn viz_b(bands: [f32], i: u64) -> f32 {
+    if bands.len() == 0 { return 0.0 }
+    bands[i % bands.len()]
+}
+
+priv fn viz_fill_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, rw: f32, rh: f32, ink: ui.Color) {
+    let a = ui.canvas.Pt.new(x, y)
+    let b = ui.canvas.Pt.new(x + rw, y)
+    let p = ui.canvas.Pt.new(x + rw, y + rh)
+    let q = ui.canvas.Pt.new(x, y + rh)
+    c.tri_solid(a, b, p, ink, 0u32)
+    c.tri_solid(a, p, q, ink, 0u32)
+}
+
+priv fn viz_fill_circle(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, ink: ui.Color) {
+    if r <= 0.2 { return }
+    let segs = 12u64
+    for i in 0..segs {
+        let a0 = 6.2831853 * i.to_f32() / segs.to_f32()
+        let a1 = 6.2831853 * (i + 1u64).to_f32() / segs.to_f32()
+        let p0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * r, cy + std.f32.sin(a0) * r)
+        let p1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * r, cy + std.f32.sin(a1) * r)
+        c.tri_solid(ui.canvas.Pt.new(cx, cy), p0, p1, ink, 0u32)
     }
 }
 
 /// Paints the active audio visualization (canvas-local coordinates `w` x `h`).
-priv fn paint_viz(mut c: ui.canvas.Ctx, kind: u64, bands: [f32], level: f32, phase: f32, w: f32, h: f32, t: AppTheme) {
+/// 0-3 are the core types; 4-23 are the 20 experimental visualizations.
+priv fn paint_viz(mut c: ui.canvas.Ctx, kind: u64, bands: [f32], hist: [f32], level: f32, phase: f32, w: f32, h: f32, t: AppTheme, opacity: f32) {
     let lvl = std.f32.max(0.0, std.f32.min(1.0, level))
+    let alpha = std.f32.max(0.0, std.f32.min(1.0, opacity))
+    let ac = t.accent.with_alpha(alpha)
+    let soft = t.muted.with_alpha(alpha * 0.60)
+    let faint = t.muted.with_alpha(alpha * 0.24)
+    let tau: f32 = 6.2831853
     if kind == 0u64 {
         // Wave: flowing line whose amplitude follows the spectrum level.
-        let st = ui.canvas.StrokeStyle { width: 1.8, ink: t.accent, caps: ui.CAP_ROUND }
+        let st = ui.canvas.StrokeStyle { width: 1.8, ink: ac, caps: ui.CAP_ROUND }
         let n = 44u64
         let px = 2.0
         let py = h * 0.5
         for i in 1..=n {
             let x = 2.0 + (w - 4.0) * i.to_f32() / n.to_f32()
-            let band_i = (i % 8u64)
-            let b = if band_i < bands.len() { bands[band_i] } else { lvl }
+            let b = viz_b(bands, i)
             let amp = (0.12 + lvl * 0.55 + b * 0.35) * h * 0.42
             let y = h * 0.5 + std.f32.sin(phase + i.to_f32() * 0.42) * amp
             c.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(x, y), st)
@@ -3094,10 +3422,10 @@ priv fn paint_viz(mut c: ui.canvas.Ctx, kind: u64, bands: [f32], level: f32, pha
         let base = h - bw * 0.25
         let max_h = h - bw * 0.5
         for i in 0..8u64 {
-            let b = if i < bands.len() { bands[i] } else { 0.0 }
+            let b = viz_b(bands, i)
             let bh = 2.0 + std.f32.max(0.0, std.f32.min(1.0, b)) * (max_h - 2.0)
             let x = 6.0 + bw * (i.to_f32() + 0.5)
-            let st = ui.canvas.StrokeStyle { width: bw * 0.5, ink: t.accent, caps: ui.CAP_ROUND }
+            let st = ui.canvas.StrokeStyle { width: bw * 0.5, ink: ac, caps: ui.CAP_ROUND }
             c.line(ui.canvas.Pt.new(x, base), ui.canvas.Pt.new(x, base - bh), st)
         }
     } else if kind == 2u64 {
@@ -3105,60 +3433,470 @@ priv fn paint_viz(mut c: ui.canvas.Ctx, kind: u64, bands: [f32], level: f32, pha
         let cx = w * 0.5
         let cy = h * 0.5
         let r = h * 0.16 + lvl * h * 0.26
-        let st1 = ui.canvas.StrokeStyle { width: 2.0, ink: t.accent, caps: ui.CAP_ROUND }
-        c.arc(ui.canvas.Pt.new(cx, cy), r, 0.0, 6.2832, st1)
+        let st1 = ui.canvas.StrokeStyle { width: 2.0, ink: ac, caps: ui.CAP_ROUND }
+        c.arc(ui.canvas.Pt.new(cx, cy), r, 0.0, tau, st1)
         let r2 = r * 0.55 + std.f32.sin(phase) * 1.5
         if r2 > 1.5 {
-            let st2 = ui.canvas.StrokeStyle { width: 1.4, ink: t.muted, caps: ui.CAP_ROUND }
-            c.arc(ui.canvas.Pt.new(cx, cy), r2, 0.0, 6.2832, st2)
+            let st2 = ui.canvas.StrokeStyle { width: 1.4, ink: soft, caps: ui.CAP_ROUND }
+            c.arc(ui.canvas.Pt.new(cx, cy), r2, 0.0, tau, st2)
         }
-    } else {
+    } else if kind == 3u64 {
         // VU meter: 20 segments lit from the left by the overall level.
         let segs = 20u64
         let seg_w = (w - 12.0) / segs.to_f32()
         let lit = std.num.min(segs, (lvl * segs.to_f32()).to_u64() + (if lvl > 0.02 { 1u64 } else { 0u64 }))
         for i in 0..segs {
             let x = 6.0 + seg_w * (i.to_f32() + 0.5)
-            let ink = if i < lit { t.accent } else { t.border }
+            let ink = if i < lit { ac } else { faint }
             let st = ui.canvas.StrokeStyle { width: seg_w * 0.62, ink, caps: ui.CAP_ROUND }
             c.line(ui.canvas.Pt.new(x, h * 0.66), ui.canvas.Pt.new(x, h * 0.34), st)
+        }
+    } else if kind == 4u64 {
+        // 1. Radial spectrum halo.
+        let cx = w * 0.5
+        let cy = h * 0.5
+        let r0 = h * 0.18
+        for i in 0..20u64 {
+            let a = tau * i.to_f32() / 20.0 + phase * 0.18
+            let b = viz_b(bands, i)
+            let len = 2.0 + b * h * 0.62
+            let ux = std.f32.cos(a)
+            let uy = std.f32.sin(a) * 0.62
+            let ink = if i % 2u64 == 0 { ac } else { soft }
+            let st = ui.canvas.StrokeStyle { width: 1.8, ink, caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(cx + ux * r0, cy + uy * r0), ui.canvas.Pt.new(cx + ux * (r0 + len), cy + uy * (r0 + len)), st)
+        }
+        c.arc(ui.canvas.Pt.new(cx, cy), r0 * 0.55, 0.0, tau, ui.canvas.StrokeStyle { width: 1.2, ink: faint, caps: ui.CAP_ROUND })
+    } else if kind == 5u64 {
+        // 2. Dual-mirror waveform.
+        let mid = h * 0.5
+        let n = 48u64
+        for sgn in 0..2u64 {
+            let dir: f32 = if sgn == 0 { -1.0 } else { 1.0 }
+            let ink = if sgn == 0 { ac } else { soft }
+            let st = ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND }
+            let px = 2.0
+            let py = mid
+            for i in 1..=n {
+                let x = 2.0 + (w - 4.0) * i.to_f32() / n.to_f32()
+                let b = viz_b(bands, i)
+                let amp = (2.0 + lvl * h * 0.30 + b * h * 0.34) * (0.45 + 0.55 * std.f32.sin(i.to_f32() * 0.33 + phase).abs())
+                let y = mid + dir * amp
+                c.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(x, y), st)
+                px = x
+                py = y
+            }
+        }
+        c.line(ui.canvas.Pt.new(0.0, mid), ui.canvas.Pt.new(w, mid), ui.canvas.StrokeStyle { width: 1.0, ink: faint, caps: ui.CAP_ROUND })
+    } else if kind == 6u64 {
+        // 3. Liquid ferrofluid blobs.
+        for i in 0..4u64 {
+            let b = viz_b(bands, i * 2u64)
+            let r = 4.0 + b * h * 0.52
+            let cx = w * (0.16 + 0.22 * i.to_f32()) + std.f32.sin(phase * 1.1 + i.to_f32()) * 7.0
+            let cy = h * 0.5 + std.f32.cos(phase * 0.8 + i.to_f32() * 1.7) * h * 0.16
+            let ink = if i % 2u64 == 0 { t.accent.with_alpha(alpha * 0.55) } else { t.muted.with_alpha(alpha * 0.40) }
+            viz_fill_circle(mut c, cx, cy, r, ink)
+        }
+    } else if kind == 7u64 {
+        // 4. Cymatic sand/water rings.
+        let cx = w * 0.5
+        let cy = h * 0.5
+        for i in 0..6u64 {
+            let b = viz_b(bands, i)
+            let r = 4.0 + i.to_f32() * (h * 0.075) + lvl * 5.0 * std.f32.sin(phase + i.to_f32())
+            if r > 1.5 {
+                let ink = if i % 3u64 == 0 { ac } else if i % 3u64 == 1 { soft } else { faint }
+                c.arc(ui.canvas.Pt.new(cx, cy), r, 0.0, tau, ui.canvas.StrokeStyle { width: 1.3, ink, caps: ui.CAP_ROUND })
+            }
+            let _ = b
+        }
+        for i in 0..8u64 {
+            let a = tau * i.to_f32() / 8.0 + phase * 0.2
+            c.line(ui.canvas.Pt.new(cx + std.f32.cos(a) * 2.0, cy + std.f32.sin(a) * 2.0),
+                ui.canvas.Pt.new(cx + std.f32.cos(a) * (h * 0.45), cy + std.f32.sin(a) * (h * 0.45)),
+                ui.canvas.StrokeStyle { width: 1.0, ink: faint, caps: ui.CAP_ROUND })
+        }
+    } else if kind == 8u64 {
+        // 5. 3D wireframe terrain.
+        for r in 0..4u64 {
+            let base_y = 9.0 + r.to_f32() * ((h - 18.0) / 3.0)
+            let ink = if r % 2u64 == 0 { ac } else { soft }
+            let st = ui.canvas.StrokeStyle { width: 1.3, ink, caps: ui.CAP_ROUND }
+            let px = 2.0
+            let py = base_y
+            for i in 1..=30u64 {
+                let x = 2.0 + (w - 4.0) * i.to_f32() / 30.0
+                let b = viz_b(bands, (i + r) % 8u64)
+                let amp = (1.5 + lvl * 6.0 + b * 5.0) * (0.4 + r.to_f32() * 0.22)
+                let y = base_y + std.f32.sin(phase * 1.4 + i.to_f32() * 0.36 + r.to_f32() * 0.8) * amp
+                c.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(x, y), st)
+                px = x
+                py = y
+            }
+        }
+    } else if kind == 9u64 {
+        // 6. Infinite neon tunnel.
+        let cx = w * 0.5
+        let cy = h * 0.5
+        for i in 0..5u64 {
+            let f = 1.0 - i.to_f32() * 0.165 + std.f32.sin(phase * 0.5 + i.to_f32()) * 0.015
+            let hw = w * 0.46 * f
+            let hh = h * 0.44 * f
+            let ink = if i % 2u64 == 0 { ac } else { soft }
+            let st = ui.canvas.StrokeStyle { width: 1.3, ink, caps: ui.CAP_ROUND }
+            let tl = ui.canvas.Pt.new(cx - hw, cy - hh)
+            let tr = ui.canvas.Pt.new(cx + hw, cy - hh)
+            let br = ui.canvas.Pt.new(cx + hw, cy + hh)
+            let bl = ui.canvas.Pt.new(cx - hw, cy + hh)
+            c.line(tl, tr, st)
+            c.line(tr, br, st)
+            c.line(br, bl, st)
+            c.line(bl, tl, st)
+        }
+        c.line(ui.canvas.Pt.new(cx - w * 0.2, cy), ui.canvas.Pt.new(cx + w * 0.2, cy),
+            ui.canvas.StrokeStyle { width: 1.0, ink: faint, caps: ui.CAP_ROUND })
+    } else if kind == 10u64 {
+        // 7. Particle starfield vortex.
+        let cx = w * 0.5
+        let cy = h * 0.5
+        for i in 0..34u64 {
+            let b = viz_b(bands, i)
+            let a = i.to_f32() * 0.61803 + phase * (0.45 + (i % 3u64).to_f32() * 0.2)
+            let r = 4.0 + ((i * 11u64) % 23u64).to_f32() * (h * 0.020) + lvl * 4.0
+            let ux = std.f32.cos(a)
+            let uy = std.f32.sin(a) * 0.62
+            let x = cx + ux * r
+            let y = cy + uy * r
+            let len = 1.5 + b * 6.0
+            let ink = if i % 3u64 == 0 { ac } else if i % 3u64 == 1 { soft } else { faint }
+            c.line(ui.canvas.Pt.new(x - ux * len, y - uy * len), ui.canvas.Pt.new(x, y),
+                ui.canvas.StrokeStyle { width: 1.3, ink, caps: ui.CAP_ROUND })
+        }
+    } else if kind == 11u64 {
+        // 8. Morphing alien horizons.
+        c.arc(ui.canvas.Pt.new(w * 0.5, h * 1.9), h * 1.52, 3.65, 5.78,
+            ui.canvas.StrokeStyle { width: 1.6, ink: soft, caps: ui.CAP_ROUND })
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink: ac, caps: ui.CAP_ROUND }
+        let px = 2.0
+        let py = h * 0.56
+        for i in 1..=36u64 {
+            let x = 2.0 + (w - 4.0) * i.to_f32() / 36.0
+            let b = viz_b(bands, i)
+            let y = h * 0.58 + std.f32.sin(phase * 0.9 + i.to_f32() * 0.28) * (1.5 + b * 4.0)
+            c.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(x, y), st)
+            px = x
+            py = y
+        }
+        for i in 0..7u64 {
+            let sx = w * (0.1 + 0.12 * i.to_f32()) + std.f32.sin(phase * 0.3 + i.to_f32()) * 3.0
+            viz_fill_circle(mut c, sx, h * (0.15 + 0.05 * (i % 3u64).to_f32()), 1.0, faint)
+        }
+    } else if kind == 12u64 {
+        // 9. Oscilloscope Lissajous knots.
+        let cx = w * 0.5
+        let cy = h * 0.5
+        for layer in 0..2u64 {
+            let ink = if layer == 0 { ac } else { soft }
+            let st = ui.canvas.StrokeStyle { width: if layer == 0 { 1.7 } else { 1.2 }, ink, caps: ui.CAP_ROUND }
+            let px = cx
+            let py = cy
+            for j in 0..=80u64 {
+                let ang = tau * j.to_f32() / 80.0
+                let x = cx + std.f32.sin(3.0 * ang + phase * (if layer == 0 { 1.0 } else { 0.7 })) * w * 0.40
+                let y = cy + std.f32.sin(2.0 * ang + layer.to_f32() * 1.2) * h * 0.44
+                if j > 0u64 { c.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(x, y), st) }
+                px = x
+                py = y
+            }
+        }
+    } else if kind == 13u64 {
+        // 10. Shader raymarched fractals (nested rotating polygons).
+        let cx = w * 0.5
+        let cy = h * 0.5
+        for l in 0..4u64 {
+            let sides = 5u64 + l
+            let r = h * (0.12 + 0.09 * l.to_f32()) + lvl * h * 0.08
+            let rot = phase * (l.to_f32() + 0.5) * 0.5
+            let ink = if l % 2u64 == 0 { ac } else { soft }
+            let st = ui.canvas.StrokeStyle { width: 1.3, ink, caps: ui.CAP_ROUND }
+            let start = ui.canvas.Pt.new(cx + std.f32.cos(rot) * r, cy + std.f32.sin(rot) * r)
+            let px = start.x
+            let py = start.y
+            for i in 1..=sides {
+                let a = rot + tau * i.to_f32() / sides.to_f32()
+                let x = cx + std.f32.cos(a) * r
+                let y = cy + std.f32.sin(a) * r
+                c.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(x, y), st)
+                px = x
+                py = y
+            }
+        }
+    } else if kind == 14u64 {
+        // 11. CRT scanline & VHS glitch.
+        for row in 0..9u64 {
+            let y = 4.0 + row.to_f32() * 4.2
+            let jitter = std.f32.sin(phase * 4.0 + row.to_f32() * 1.3) * lvl * 5.0
+            let st = ui.canvas.StrokeStyle { width: 1.0, ink: faint, caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(std.f32.max(0.0, jitter), y), ui.canvas.Pt.new(w - 2.0, y), st)
+            if lvl > 0.25 && row % 3u64 == 0u64 {
+                let gx = w * 0.12 + std.f32.abs(std.f32.sin(phase * 1.7 + row.to_f32())) * w * 0.35
+                viz_fill_rect(mut c, gx, y - 1.0, w * 0.28, 2.2, ac)
+            }
+        }
+        let vx = w * (0.5 + 0.42 * std.f32.sin(phase * 0.45))
+        viz_fill_rect(mut c, vx, 2.0, 2.4, h - 4.0, soft)
+    } else if kind == 15u64 {
+        // 12. Animated cassette / turntable deck.
+        let cy = h * 0.5
+        let r = h * 0.27
+        let lx = w * 0.32
+        let rx = w * 0.68
+        c.arc(ui.canvas.Pt.new(lx, cy), r, 0.0, tau, ui.canvas.StrokeStyle { width: 1.6, ink: ac, caps: ui.CAP_ROUND })
+        c.arc(ui.canvas.Pt.new(rx, cy), r, 0.0, tau, ui.canvas.StrokeStyle { width: 1.6, ink: soft, caps: ui.CAP_ROUND })
+        c.arc(ui.canvas.Pt.new(lx, cy), r * 0.42, 0.0, tau, ui.canvas.StrokeStyle { width: 1.2, ink: soft, caps: ui.CAP_ROUND })
+        c.arc(ui.canvas.Pt.new(rx, cy), r * 0.42, 0.0, tau, ui.canvas.StrokeStyle { width: 1.2, ink: ac, caps: ui.CAP_ROUND })
+        for reel in 0..2u64 {
+            let cx = if reel == 0u64 { lx } else { rx }
+            let dir: f32 = if reel == 0u64 { 1.0 } else { -1.0 }
+            for sp in 0..4u64 {
+                let a = phase * 1.6 * dir + tau * sp.to_f32() / 4.0
+                c.line(ui.canvas.Pt.new(cx, cy),
+                    ui.canvas.Pt.new(cx + std.f32.cos(a) * r * 0.72, cy + std.f32.sin(a) * r * 0.72),
+                    ui.canvas.StrokeStyle { width: 1.2, ink: faint, caps: ui.CAP_ROUND })
+            }
+        }
+        c.line(ui.canvas.Pt.new(lx + r, cy - r * 0.55), ui.canvas.Pt.new(rx - r, cy - r * 0.55),
+            ui.canvas.StrokeStyle { width: 1.2, ink: soft, caps: ui.CAP_ROUND })
+        c.line(ui.canvas.Pt.new(lx + r, cy + r * 0.55), ui.canvas.Pt.new(rx - r, cy + r * 0.55),
+            ui.canvas.StrokeStyle { width: 1.2, ink: soft, caps: ui.CAP_ROUND })
+    } else if kind == 16u64 {
+        // 13. Pixel-art weather diorama.
+        let cols = 34u64
+        let rows = 4u64
+        let cw = (w - 10.0) / cols.to_f32()
+        for ci in 0..cols {
+            let b = viz_b(bands, ci)
+            for row in 0..rows {
+                let x = 5.0 + ci.to_f32() * cw
+                let y = 4.0 + row.to_f32() * ((h - 8.0) / rows.to_f32())
+                let ink = if (ci + row) % 3u64 == 0u64 && b > 0.22 { soft } else { faint }
+                viz_fill_rect(mut c, x, y, 1.8, 1.8, ink)
+            }
+        }
+        for d in 0..16u64 {
+            let x = 4.0 + ((d * 37u64) % 280u64).to_f32() * (w / 300.0) + std.f32.sin(phase + d.to_f32()) * 2.0
+            let y = 4.0 + ((d * 13u64 + (phase * 22.0).to_u64()) % 34u64).to_f32()
+            let ink = if d % 2u64 == 0u64 { soft } else { faint }
+            c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x - 1.0, y + 4.0),
+                ui.canvas.StrokeStyle { width: 1.2, ink, caps: ui.CAP_ROUND })
+        }
+        if lvl > 0.32 {
+            let lx = w * 0.72
+            let ls = ui.canvas.StrokeStyle { width: 1.5, ink: ac, caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(lx, 5.0), ui.canvas.Pt.new(lx - 4.0, 17.0), ls)
+            c.line(ui.canvas.Pt.new(lx - 4.0, 17.0), ui.canvas.Pt.new(lx + 2.0, 19.0), ls)
+            c.line(ui.canvas.Pt.new(lx + 2.0, 19.0), ui.canvas.Pt.new(lx - 2.0, 31.0), ls)
+        }
+    } else if kind == 17u64 {
+        // 14. Kinetic lyric / chord typography (snapping type blocks).
+        let n = 9u64
+        for i in 0..n {
+            let b = viz_b(bands, i)
+            let bw = (w * 0.90 / n.to_f32()) * 0.52
+            let x = w * 0.04 + i.to_f32() * (w * 0.90 / n.to_f32()) + std.f32.sin(phase * 1.5 + i.to_f32()) * 2.0
+            let bh = 4.0 + b * (h - 10.0)
+            let y = (h - bh) * 0.5
+            let ink = if i % 2u64 == 0 { ac } else { soft }
+            viz_fill_rect(mut c, x, y, bw, bh, ink)
+        }
+    } else if kind == 18u64 {
+        // 15. Paper-cut parallax diorama.
+        for layer in 0..3u64 {
+            let base_y = h * (0.78 - layer.to_f32() * 0.20)
+            let ink = if layer == 0 { ac } else if layer == 1 { soft } else { faint }
+            let st = ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND }
+            let px = 2.0
+            let py = base_y
+            for i in 1..=28u64 {
+                let x = 2.0 + (w - 4.0) * i.to_f32() / 28.0
+                let ridge = std.f32.sin(phase * (0.35 + layer.to_f32() * 0.28) + i.to_f32() * 0.42 + layer.to_f32() * 1.6).abs()
+                let b = viz_b(bands, i + layer)
+                let y = base_y - ridge * (4.0 + lvl * 4.0 + b * 3.0)
+                c.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(x, y), st)
+                px = x
+                py = y
+            }
+        }
+    } else if kind == 19u64 {
+        // 16. Addressable LED matrix / strip chase.
+        let cols = 32u64
+        let rows = 4u64
+        let cw = (w - 10.0) / cols.to_f32()
+        let rh = (h - 8.0) / rows.to_f32()
+        for ci in 0..cols {
+            for row in 0..rows {
+                let b = viz_b(bands, (ci + row) % 8u64)
+                let chase = 0.5 + 0.5 * std.f32.sin(phase * 2.2 - ci.to_f32() * 0.5 + row.to_f32() * 0.3)
+                let v = std.f32.min(1.0, b * 0.7 + chase * 0.45)
+                let x = 5.0 + ci.to_f32() * cw
+                let y = 4.0 + row.to_f32() * rh
+                if v > 0.34 {
+                    let ink = t.accent.with_alpha(alpha * (0.25 + 0.72 * v))
+                    viz_fill_rect(mut c, x, y, cw * 0.62, rh * 0.58, ink)
+                } else {
+                    viz_fill_rect(mut c, x, y, cw * 0.62, rh * 0.58, faint)
+                }
+            }
+        }
+    } else if kind == 20u64 {
+        // 17. Spectrogram waterfall.
+        let cols = 32u64
+        let rows = 8u64
+        let cw = (w - 8.0) / cols.to_f32()
+        let rh = (h - 6.0) / rows.to_f32()
+        let frames = hist.len() / 8u64
+        for ci in 0..cols {
+            let from_end = cols - 1u64 - ci
+            if from_end < frames {
+                let base = (frames - 1u64 - from_end) * 8u64
+                for row in 0..rows {
+                    let b = std.f32.max(0.0, std.f32.min(1.0, hist[base + row]))
+                    let ink = t.accent.with_alpha(alpha * (0.10 + 0.85 * b))
+                    viz_fill_rect(mut c, 4.0 + ci.to_f32() * cw, 3.0 + row.to_f32() * rh, cw + 0.4, rh + 0.4, ink)
+                }
+            } else if frames == 0u64 {
+                let b = viz_b(bands, ci % 8u64)
+                for row in 0..rows {
+                    let bb = std.f32.max(0.0, std.f32.min(1.0, b * (1.0 - row.to_f32() / rows.to_f32() * 0.5)))
+                    let ink = t.accent.with_alpha(alpha * (0.08 + 0.70 * bb))
+                    viz_fill_rect(mut c, 4.0 + ci.to_f32() * cw, 3.0 + row.to_f32() * rh, cw + 0.4, rh + 0.4, ink)
+                }
+            }
+        }
+    } else if kind == 21u64 {
+        // 18. Voronoi stained glass.
+        let cx = w * 0.5
+        let cy = h * 0.5
+        let rot = phase * 0.25
+        for i in 0..12u64 {
+            let a0 = tau * i.to_f32() / 12.0 + rot
+            let a1 = tau * (i + 1u64).to_f32() / 12.0 + rot
+            let b = viz_b(bands, i)
+            let r_in = h * 0.10
+            let r_out = h * (0.34 + b * 0.18)
+            let p_in0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * r_in * 1.4, cy + std.f32.sin(a0) * r_in)
+            let p_in1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * r_in * 1.4, cy + std.f32.sin(a1) * r_in)
+            let p_out0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * r_out * 1.7, cy + std.f32.sin(a0) * r_out)
+            let p_out1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * r_out * 1.7, cy + std.f32.sin(a1) * r_out)
+            let fill_ink = if i % 2u64 == 0 { t.accent.with_alpha(alpha * (0.12 + 0.45 * b)) } else { t.muted.with_alpha(alpha * (0.08 + 0.28 * b)) }
+            c.tri_solid(p_in0, p_out0, p_out1, fill_ink, 0u32)
+            c.tri_solid(p_in0, p_out1, p_in1, fill_ink, 0u32)
+            let edge = if b > 0.45 { ac } else { soft }
+            let es = ui.canvas.StrokeStyle { width: 1.1, ink: edge, caps: ui.CAP_ROUND }
+            c.line(p_in0, p_out0, es)
+            c.line(p_out0, p_out1, es)
+        }
+    } else if kind == 22u64 {
+        // 19. Vector plot / laser strokes.
+        let cx = w * 0.5
+        let cy = h * 0.5
+        for i in 0..4u64 {
+            let b = viz_b(bands, i)
+            let ang = phase * (0.5 + i.to_f32() * 0.23) + i.to_f32() * 1.1
+            let len = w * (0.32 + b * 0.16)
+            let dx = std.f32.cos(ang) * len
+            let dy = std.f32.sin(ang) * len * 0.34
+            let ink = if i % 2u64 == 0 { ac } else { soft }
+            let st = ui.canvas.StrokeStyle { width: if i == 0 { 1.6 } else { 1.0 }, ink, caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(cx - dx, cy - dy), ui.canvas.Pt.new(cx + dx, cy + dy), st)
+        }
+        viz_fill_circle(mut c, cx, cy, 1.8 + lvl * 2.2, ac)
+    } else {
+        // 20. Stem-split stage: drums | bass | vocals | pads.
+        let band_w = w / 4.0
+        // drums: percussive ticks
+        for i in 0..7u64 {
+            let b = viz_b(bands, i % 2u64)
+            let x = 6.0 + i.to_f32() * ((band_w - 12.0) / 7.0)
+            let bh = 3.0 + b * (h - 12.0)
+            viz_fill_rect(mut c, x, h - 5.0 - bh, 2.2, bh, ac)
+        }
+        // bass: floor swell
+        let bass_st = ui.canvas.StrokeStyle { width: 1.8, ink: soft, caps: ui.CAP_ROUND }
+        let bx = band_w + 4.0
+        let by = h - 8.0 - viz_b(bands, 1u64) * h * 0.26
+        for i in 1..=12u64 {
+            let x = band_w + 4.0 + (band_w - 8.0) * i.to_f32() / 12.0
+            let y = h - 9.0 - std.f32.abs(std.f32.sin(phase * 1.2 + i.to_f32() * 0.5)) * (2.0 + viz_b(bands, 2u64) * h * 0.32)
+            c.line(ui.canvas.Pt.new(bx, by), ui.canvas.Pt.new(x, y), bass_st)
+            bx = x
+            by = y
+        }
+        // vocals: center ribbon
+        let vx0 = band_w * 2.0 + 6.0
+        let vy0 = h * 0.5
+        let vst = ui.canvas.StrokeStyle { width: 1.8, ink: ac, caps: ui.CAP_ROUND }
+        let px = vx0
+        let py = vy0
+        for i in 1..=14u64 {
+            let x = band_w * 2.0 + 6.0 + (band_w - 12.0) * i.to_f32() / 14.0
+            let b = viz_b(bands, 3u64 + i % 3u64)
+            let y = h * 0.5 + std.f32.sin(phase * 2.0 + i.to_f32() * 0.7) * (1.5 + b * h * 0.30)
+            c.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(x, y), vst)
+            px = x
+            py = y
+        }
+        // pads: ambient fog circles
+        for i in 0..3u64 {
+            let b = viz_b(bands, 4u64 + i)
+            let cx = band_w * 3.0 + band_w * (0.22 + 0.28 * i.to_f32()) + std.f32.sin(phase + i.to_f32()) * 2.0
+            let cy = h * 0.5 + std.f32.cos(phase * 0.7 + i.to_f32() * 1.4) * h * 0.16
+            viz_fill_circle(mut c, cx, cy, 4.0 + b * h * 0.30, faint)
+        }
+        for sep in 1..4u64 {
+            let sx = band_w * sep.to_f32()
+            c.line(ui.canvas.Pt.new(sx, h * 0.18), ui.canvas.Pt.new(sx, h * 0.82),
+                ui.canvas.StrokeStyle { width: 1.0, ink: faint, caps: ui.CAP_ROUND })
         }
     }
 }
 
-/// Clickable visualization strip at the bottom of the now-playing/lyrics pane.
+/// Clickable, borderless visualization drawn directly over the now-playing/lyrics
+/// pane background: semi-transparent, no box/label/tooltip. Clicking cycles to the
+/// next enabled type; hovering overlays prev/next controls on the right.
 priv fn draw_viz(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
     if !s.viz_on { return }
-    let bg = if bg_visible(s) { t.bg.with_alpha(alpha_cap(blend_center(s) + 0.14)) } else { t.panel.with_alpha(0.55) }
-    let st = v.style(ui.Style {
-        bg: .Some(bg)
-        hover_bg: .Some(t.hover)
-        border_w: 1.0
-        border: .Some(t.border)
-        radius: 8.0
-        pad: ui.Insets.xy(6.0, 4.0)
-    })
-    v.row("viz", ui.Box { style: st, w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, gap: 6.0 }) { mut v =>
-        v.on_click(.CycleVizKind)
-        v.describe_click_label("Audio visualization: ${viz_kind_label(s.viz_kind)}; click to cycle")
-        v.canvas("viz_canvas", ui.Size { w: 196.0, h: 32.0 }) { mut c, _ =>
-            paint_viz(mut c, s.viz_kind, s.viz_bands.view_of(), s.viz_level, s.viz_phase, 196.0, 32.0, t)
-        }
-        v.col("viz_meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
-            v.text_box("t", viz_kind_label(s.viz_kind), .Fill, .Hug, v.style(ui.Style {
-                font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Right),
-                color: .Some(t.text),
-                text_trim: .Cap,
-            }))
-            v.text_box("s", "click to cycle", .Fill, .Hug, v.style(ui.Style {
-                font: ui.Font.aligned(9.5, ui.FACE_REGULAR, .Right),
-                color: .Some(t.muted),
-                text_trim: .Cap,
-            }))
+    v.stack("viz", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 } }, |mut v| {
+        v.row("viz_main", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+            v.on_click(.CycleVizKind)
+            v.describe_click_label("Audio visualization: ${viz_kind_label(s.viz_kind)}; click to cycle")
+            v.canvas("viz_canvas", ui.Size { w: 304.0, h: 44.0 }) { mut c, _ =>
+                paint_viz(mut c, s.viz_kind, s.viz_bands.view_of(), s.viz_hist.view_of(), s.viz_level, s.viz_phase, 304.0, 44.0, t, s.viz_opacity)
+            }
         })
-        icon(mut v, "viz_chev", "chevron-down", 12.0, t.muted)
-    }
-    tip_on(mut v, "Audio visualization: ${viz_kind_label(s.viz_kind)} — click to cycle Wave, Bars, Pulse, VU meter, None")
+        if s.viz_hover {
+            let nav_layer_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: false
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 0.0 }
+            })
+            v.col("viz_nav_layer", ui.Box { style: nav_layer_st, w: .Fill, h: .Fill, align: .End, justify: .Center }, |mut v| {
+                v.row("viz_nav", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 2.0 }, |mut v| {
+                    icon_button(mut v, "viz_prev", "chevron-left", "Previous visualization", .Ghost, t, .CycleVizPrev)
+                    icon_button(mut v, "viz_next", "chevron-right", "Next visualization", .Ghost, t, .CycleVizNext)
+                })
+            })
+        }
+    })
+    let was_hover = s.viz_hover
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+        match ev.kind {
+            .Leave => if was_hover { .Send(.VizHover(false)) } else { .Pass },
+            .Move => if !was_hover { .Send(.VizHover(true)) } else { .Pass },
+            _ => .Pass
+        }
+    })
 }
 
 priv fn draw_right(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
@@ -3167,7 +3905,7 @@ priv fn draw_right(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
     v.col("right", ui.Box { style: panel_st, w: .Fixed { pt: 336.0 }, h: .Fill, gap: 12.0 }) { mut v =>
         if s.current is .None {
             v.col("np_idle", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets { left: 0.0, top: 20.0, right: 0.0, bottom: 10.0 } }) { mut v =>
-                icon(mut v, "np_idle_ic", "music-2", 34.0, t.faint)
+                icon(mut v, "np_idle_ic", "cassette-tape", 34.0, t.faint)
                 v.text("np_idle_t", "Nothing playing", v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.muted) }))
                 v.text("np_idle_h", "Pick a track from the list to begin.", v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) }))
             }
@@ -3184,7 +3922,7 @@ priv fn draw_right(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
 
 /// Small tab strip for the 400 pt compact view: six labels in one row.
 priv fn compact_tabs(mut v: ui.View<Msg>, choice: u64, t: AppTheme) {
-    let names = ["Lyrics", "Playlists", "Library", "Theme", "Settings", "About"]
+    let names = ["Now Playing", "Playlists", "Library", "Theme", "Settings", "About"]
     v.row("cp_tabs", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 3.0 }, |mut v| {
         for i in 0..names.len() {
             let active = i == choice
@@ -3315,6 +4053,7 @@ priv fn compact_track_row(mut v: ui.View<Msg>, key: str, num: u64, title: str, s
         } else if has_lyrics {
             icon(mut v, "lyr", "captions", 13.0, t.faint)
         }
+        compact_round_btn(mut v, "info", "info", "Song info", t.faint, t, .OpenInfo(track_idx))
         compact_round_btn(mut v, "hbtn", "heart", if loved { "Remove from Liked Songs" } else { "Add to Liked Songs" },
             if loved { t.accent } else { t.faint }, t, .ToggleLovedAt(track_idx))
         if in_playlist {
@@ -3338,7 +4077,10 @@ priv fn draw_compact_library(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
         } else if s.drill_kind == 1u64 { s.drill_key.clone() }
         else if s.drill_kind == 2u64 { s.drill_key.clone() }
         else if s.nav == 3u64 { "Recent" } else if s.nav == 1u64 { "Albums" } else if s.nav == 2u64 { "Artists" } else { "Songs" }
-        let count_line = "${s.tracks.len()} tracks  ·  showing ${s.visible.len()}"
+        let cp_dup_txt: str = if !s.playlist_open && s.duplicate_count > 0u64 {
+            if s.show_dupes { "  ·  duplicates shown" } else { "  ·  ${s.duplicate_count} hidden" }
+        } else { "" }
+        let count_line = "${s.visible.len()} of ${s.tracks.len()} tracks$cp_dup_txt"
         v.row("cp_lib_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
             if s.playlist_open || s.drill_kind != 0u64 {
                 icon_button(mut v, "cp_lib_back", "chevron-left", "Back", .Outline, t, .Back)
@@ -3347,8 +4089,11 @@ priv fn draw_compact_library(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
                 v.text_box("vt", clip_str(view_title, 26), .Fill, .Hug, title_st)
                 v.text_box("vc", clip_str(count_line, 36), .Fill, .Hug, sub_st)
             })
+            if !s.playlist_open && s.duplicate_count > 0u64 {
+                icon_button(mut v, "cp_dupes", "database", if s.show_dupes { "Hide duplicate songs" } else { "Show duplicate songs" }, .Outline, t, .ToggleShowDupes)
+            }
             if s.visible.len() > 0 {
-                button_sized(mut v, "cp_play_all", "Play all", .Secondary, .Sm, t, .PlayAll)
+                icon_button(mut v, "cp_play_all", "play", "Play all", .Secondary, t, .PlayAll)
             }
         }
         let field_st = v.style(ui.Style {
@@ -3433,7 +4178,7 @@ priv fn draw_compact_library(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
 /// Narrow single-pane compact layout: top bar + six tabs; Lyrics tab reuses the
 /// right now-playing/lyrics pane at its native 336 pt width.
 priv fn draw_compact(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
-    let bg = if bg_visible(s) { t.bg.with_alpha(alpha_cap(blend_center(s) + 0.05)) } else { t.bg }
+    let bg = if bg_visible(s) { t.bg.with_alpha(alpha_cap(blend_center(s) + 0.09)) } else { t.bg }
     let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets { left: 12.0, top: 34.0, right: 12.0, bottom: 10.0 } })
     v.col("compact", ui.Box { style: st, w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
         v.key(ui.KeyIn.Space, ui.Mods {}, .Toggle)
@@ -3447,7 +4192,7 @@ priv fn draw_compact(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
         v.key(ui.KeyIn.End, ui.Mods {}, .ListEnd)
         v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
         v.row("cp_top", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-            icon(mut v, "cp_logo", "music-2", 16.0, t.accent)
+            icon(mut v, "cp_logo", "cassette-tape", 16.0, t.accent)
             v.text("cp_name", "So7o Music", v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(t.text) }))
             row_icon(mut v, "cp_hide", "chevron-down", "Hide to menu bar", t, t.muted, .HideToMenuBar)
             tip_on(mut v, "Hide to the menu bar; click the music note there to reopen this compact view")
@@ -3478,6 +4223,109 @@ priv fn draw_compact(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme) {
                 4 => draw_settings(mut v, s, t)
                 _ => draw_about(mut v, s, t)
             }
+        })
+    }
+}
+
+/// Song info modal: file path/format plus editable tag fields (title, artist,
+/// album, genre, year, track, disc), Locate in Finder, and Save/Cancel.
+priv fn draw_song_info(mut v: ui.View<Msg>, s: PlayerState, t: AppTheme, mw: f32) {
+    let path = if s.info_idx < s.tracks.len() { local_path(s.tracks[s.info_idx]) } else { "" }
+    let title_st = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(t.muted) })
+    let err_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.destructive) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.panel)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 14.0
+        pad: ui.Insets.all(16.0)
+        shadow_blur: 28.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.35
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.input)
+        radius: 7.0
+        pad: ui.Insets.xy(8.0, 0.0)
+    })
+    v.col("info_modal", ui.Box { style: card_st, w: .Fixed { pt: mw }, h: .Hug, gap: 10.0 }) { mut v =>
+        v.row("info_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            icon(mut v, "ic", "info", 18.0, t.accent)
+            v.text_box("t", "Song info", .Fill, .Hug, title_st)
+            icon_button(mut v, "info_close", "x", "Close song info", .Ghost, t, .CloseInfo)
+        }
+        v.col("info_file", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.row("info_file_top", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                let fname = if path.len() > 0 { path_leaf(path.clone()) } else { "No local file" }
+                v.text_box("n", clip_str(fname, 38), .Fill, .Hug, v.style(ui.Style {
+                    font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Left),
+                    color: .Some(t.text),
+                    text_trim: .Cap,
+                }))
+                if path.len() > 0 {
+                    badge(mut v, "fmt", s.info_format.clone(), t.card, t.muted, t.border)
+                    v.text("sz", fmt_bytes(s.info_size), sub_st)
+                }
+            }
+            if path.len() > 0 {
+                v.text_box("p", path.clone(), .Fill, .Hug, v.style(ui.Style {
+                    font: ui.Font.sized(10.5, ui.FACE_REGULAR),
+                    color: .Some(t.muted),
+                    text_trim: .Cap,
+                }))
+            }
+            v.row("info_loc_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                button_icon(mut v, "info_loc", "Locate in Finder", "folder-open", .Outline, t, .LocateInfo)
+                tip_on(mut v, "Reveal this audio file in Finder")
+            }
+        }
+        let spec_full = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_st }
+        v.col("info_f1", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.label_styled("Title", lbl_st)
+            v.field("info_title", "Title", s.info_title, spec_full, |move text| .InfoField(0u64, move text))
+        }
+        v.col("info_f2", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.label_styled("Artist", lbl_st)
+            v.field("info_artist", "Artist", s.info_artist, spec_full, |move text| .InfoField(1u64, move text))
+        }
+        v.col("info_f3", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.label_styled("Album", lbl_st)
+            v.field("info_album", "Album", s.info_album, spec_full, |move text| .InfoField(2u64, move text))
+        }
+        let spec_half = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_st }
+        v.row("info_row_a", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+            v.col("c1", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                v.label_styled("Genre", lbl_st)
+                v.field("info_genre", "Genre", s.info_genre, spec_half, |move text| .InfoField(3u64, move text))
+            })
+            v.col("c2", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                v.label_styled("Year", lbl_st)
+                v.field("info_year", "Year", s.info_year, spec_half, |move text| .InfoField(4u64, move text))
+            })
+        })
+        let spec_half2 = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_st }
+        v.row("info_row_b", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+            v.col("c1", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                v.label_styled("Track #", lbl_st)
+                v.field("info_track", "Track number", s.info_track, spec_half2, |move text| .InfoField(5u64, move text))
+            })
+            v.col("c2", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                v.label_styled("Disc #", lbl_st)
+                v.field("info_disc", "Disc number", s.info_disc, spec_half2, |move text| .InfoField(6u64, move text))
+            })
+        })
+        v.text_box("info_note", "MP3 (ID3v2.4) and FLAC (Vorbis comment) tags are written to the file; M4A/WAV update library info only. Audio files are never deleted.", .Fill, .Hug, sub_st)
+        if s.info_status.len() > 0 {
+            v.text_box("info_status", s.info_status, .Fill, .Hug, err_st)
+        }
+        v.row("info_actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+            v.space()
+            button_sized(mut v, "info_cancel", "Cancel", .Outline, .Sm, t, .CloseInfo)
+            button_sized(mut v, "info_save", "Save", .Primary, .Sm, t, .SaveInfo)
         })
     }
 }
@@ -3546,6 +4394,19 @@ fn draw(wid: ui.app.Main, s: PlayerState, mut v: ui.View<Msg>) {
                 })
             })
         }
+        }
+        if s.info_open {
+            let layer_st = v.style(ui.Style { overlay: true, blocks_input: true })
+            let mw: f32 = std.num.max(300.0, std.f32.min(460.0, vw - 28.0))
+            v.stack("info_layer", ui.Box { style: layer_st, w: .Fill, h: .Fill }, |mut v| {
+                let scrim_st = v.style(ui.Style { bg: .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 }) })
+                v.col("info_scrim", ui.Box { style: scrim_st, w: .Fill, h: .Fill }, |mut v| {
+                    v.on_click(.CloseInfo)
+                })
+                v.col("info_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                    draw_song_info(mut v, s, t, mw)
+                })
+            })
         }
         if s.tip.len() > 0 {
             let layer_st = v.style(ui.Style { overlay: true, blocks_input: false })
@@ -3716,6 +4577,15 @@ fn on(mut s: PlayerState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                         }
                         s.viz_bands = move nb
                         s.viz_level = Audio.level(s.h).to_f32()
+                        if s.viz_kind == 20u64 {
+                            let hn: Vec<f32> = []
+                            let hlen = s.viz_hist.len()
+                            if hlen >= 512u64 {
+                                for hi in 8..hlen { hn.push(s.viz_hist[hi]) }
+                            }
+                            for hb in s.viz_bands { hn.push(hb) }
+                            s.viz_hist = move hn
+                        }
                     } else {
                         let nb: Vec<f32> = []
                         for b in s.viz_bands { nb.push(b * 0.75) }
@@ -3811,7 +4681,10 @@ fn on(mut s: PlayerState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.about_open = false
         }
         .Escape => {
-            if s.editing_lyrics {
+            if s.info_open {
+                s.info_open = false
+                s.info_status = ""
+            } else if s.editing_lyrics {
                 s.editing_lyrics = false
                 s.edit_lines = []
                 s.edit_key = ""
@@ -3865,6 +4738,7 @@ fn on(mut s: PlayerState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.compact_mode = true
             s.compact_tab = 0u64
             s.menubar_hidden = false
+            s.anchor_window_pending = false
             s.themes_open = false
             s.settings_open = false
             s.about_open = false
@@ -3873,9 +4747,11 @@ fn on(mut s: PlayerState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.tip_want = ""
         }
         .ExitCompact => {
+            if s.compact_mode { s.full_place_pending = true }
             s.compact_mode = false
             s.compact_tab = 0u64
             s.menubar_hidden = false
+            s.anchor_window_pending = false
             s.tip = ""
             s.tip_want = ""
         }
@@ -3886,16 +4762,36 @@ fn on(mut s: PlayerState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .HideToMenuBar => {
             s.menubar_hidden = true
+            s.anchor_window_pending = false
             s.tip = ""
             s.tip_want = ""
         }
         .MenuBarTick => {
             if s.menubar_handle != 0i64 {
                 let ev = Menubar.take_event(s.menubar_handle)
-                if ev == 1i32 || ev == 6i32 {
+                if ev == 1i32 {
+                    // Left click: toggle the compact window (hidden -> dropdown below the icon).
+                    if !s.menubar_hidden {
+                        s.menubar_hidden = true
+                        s.anchor_window_pending = false
+                    } else {
+                        s.menubar_hidden = false
+                        s.compact_mode = true
+                        s.compact_tab = 0u64
+                        s.anchor_window_pending = true
+                        s.themes_open = false
+                        s.settings_open = false
+                        s.about_open = false
+                        s.sidebar_open = false
+                    }
+                    s.tip = ""
+                    s.tip_want = ""
+                } else if ev == 6i32 {
+                    // Right-click menu: Show Compact View, anchored like a dropdown.
                     s.menubar_hidden = false
                     s.compact_mode = true
                     s.compact_tab = 0u64
+                    s.anchor_window_pending = true
                     s.themes_open = false
                     s.settings_open = false
                     s.about_open = false
@@ -3903,9 +4799,18 @@ fn on(mut s: PlayerState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                     s.tip = ""
                     s.tip_want = ""
                 } else if ev == 7i32 {
+                    // Right-click menu: Show Full View.
                     s.menubar_hidden = false
+                    if s.compact_mode { s.full_place_pending = true }
                     s.compact_mode = false
                     s.compact_tab = 0u64
+                    s.anchor_window_pending = false
+                    s.tip = ""
+                    s.tip_want = ""
+                } else if ev == 9i32 {
+                    // Right-click menu: Hide Window.
+                    s.menubar_hidden = true
+                    s.anchor_window_pending = false
                     s.tip = ""
                     s.tip_want = ""
                 } else if ev == 8i32 {
@@ -3919,20 +4824,190 @@ fn on(mut s: PlayerState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             save_flag("viz.txt", s.viz_on)
             if s.viz_on { cmds.after(std.time.millis(60), .Tick) } else { s.viz_bands = []; s.viz_level = 0.0 }
         }
+        .SetVizOpacity(v) => {
+            let clamped = if std.f32.is_finite(v) { std.f32.max(0.0, std.f32.min(1.0, v)) } else { 0.25 }
+            s.viz_opacity = clamped
+            save_num_flag("viz-opacity.txt", (clamped * 100.0).to_u64())
+        }
         .CycleVizKind => {
-            if s.viz_on && s.viz_kind >= 3u64 {
-                s.viz_on = false
-                save_flag("viz.txt", false)
-                s.viz_bands = []
-                s.viz_level = 0.0
-            } else {
-                let next = if s.viz_on { s.viz_kind + 1u64 } else { 0u64 }
-                s.viz_on = true
+            if s.viz_on {
+                let next = viz_next_enabled(s, s.viz_kind)
                 s.viz_kind = next
-                save_flag("viz.txt", true)
                 save_num_flag("viz-kind.txt", next)
                 s.viz_phase = 0.0
-                cmds.after(std.time.millis(60), .Tick)
+                s.viz_hist = []
+            }
+        }
+        .CycleVizPrev => {
+            if s.viz_on {
+                let prev = viz_prev_enabled(s, s.viz_kind)
+                s.viz_kind = prev
+                save_num_flag("viz-kind.txt", prev)
+                s.viz_phase = 0.0
+                s.viz_hist = []
+            }
+        }
+        .CycleVizNext => {
+            if s.viz_on {
+                let next = viz_next_enabled(s, s.viz_kind)
+                s.viz_kind = next
+                save_num_flag("viz-kind.txt", next)
+                s.viz_phase = 0.0
+                s.viz_hist = []
+            }
+        }
+        .VizHover(on) => {
+            s.viz_hover = on
+        }
+        .ToggleVizKindEnabled(k) => {
+            if k < 24u64 {
+                let bit = 1u64 << k
+                if (s.viz_enabled & bit) != 0u64 { s.viz_enabled = s.viz_enabled ^ bit }
+                else { s.viz_enabled = s.viz_enabled | bit }
+                save_num_flag("viz-enabled.txt", s.viz_enabled)
+                if !viz_enabled(s, s.viz_kind) && viz_enabled_count(s) > 0u64 {
+                    let next = viz_next_enabled(s, s.viz_kind)
+                    s.viz_kind = next
+                    save_num_flag("viz-kind.txt", next)
+                    s.viz_phase = 0.0
+                    s.viz_hist = []
+                }
+            }
+        }
+        .SetVizEnabledPreset(p) => {
+            if p == 0u64 { s.viz_enabled = 0u64 }
+            else if p == 1u64 { s.viz_enabled = 15u64 }
+            else if p == 2u64 { s.viz_enabled = 0xFFFFFFu64 }
+            save_num_flag("viz-enabled.txt", s.viz_enabled)
+            if !viz_enabled(s, s.viz_kind) && viz_enabled_count(s) > 0u64 {
+                let next = viz_next_enabled(s, s.viz_kind)
+                s.viz_kind = next
+                save_num_flag("viz-kind.txt", next)
+                s.viz_phase = 0.0
+                s.viz_hist = []
+            }
+        }
+        .ToggleVizRandom => {
+            s.viz_rand = !s.viz_rand
+            save_flag("viz-rand.txt", s.viz_rand)
+        }
+        .OpenInfo(idx) => {
+            if idx < s.tracks.len() {
+                let tr = s.tracks[idx]
+                s.info_idx = idx
+                s.info_title = tr.title.trim().clone()
+                s.info_artist = tr.artist.trim().clone()
+                s.info_album = tr.album.trim().clone()
+                s.info_genre = tr.genre.trim().clone()
+                s.info_year = tr.year.trim().clone()
+                s.info_track = tr.track.trim().clone()
+                s.info_disc = tr.disc.trim().clone()
+                let ip = local_path(tr)
+                s.info_format = if ip.len() > 0 { file_format_label(ip) } else { "Audio" }
+                s.info_size = if ip.len() > 0 { file_size(ip) } else { 0u64 }
+                s.info_status = ""
+                s.info_open = true
+                s.tip = ""
+                s.tip_want = ""
+            }
+        }
+        .CloseInfo => {
+            s.info_open = false
+            s.info_status = ""
+        }
+        .InfoField(k, text) => {
+            match k {
+                0 => s.info_title = move text,
+                1 => s.info_artist = move text,
+                2 => s.info_album = move text,
+                3 => s.info_genre = move text,
+                4 => s.info_year = move text,
+                5 => s.info_track = move text,
+                6 => s.info_disc = move text,
+                _ => {}
+            }
+            s.info_status = ""
+        }
+        .SaveInfo => {
+            if s.info_open && s.info_idx < s.tracks.len() {
+                let path = local_path(s.tracks[s.info_idx])
+                let title = s.info_title.trim().clone()
+                let artist = s.info_artist.trim().clone()
+                let album = s.info_album.trim().clone()
+                let genre = s.info_genre.trim().clone()
+                let year = s.info_year.trim().clone()
+                let track = s.info_track.trim().clone()
+                let disc = s.info_disc.trim().clone()
+                if title.len() == 0 {
+                    s.info_status = "Title can't be empty."
+                } else if path.len() == 0 {
+                    s.info_status = "This track has no local file path."
+                } else {
+                    let tag_fields = TagFields {
+                        title: title.clone(), artist: artist.clone(), album: album.clone(),
+                        genre: genre.clone(), year: year.clone(), track: track.clone(), disc: disc.clone(),
+                    }
+                    let kind = write_tags_to_file(path, TagFields {
+                        title: title.clone(), artist: artist.clone(), album: album.clone(),
+                        genre: genre.clone(), year: year.clone(), track: track.clone(), disc: disc.clone(),
+                    })
+                    if kind < 0i32 {
+                        s.info_status = "Could not write tags to this file."
+                    } else {
+                        update_track_meta(path, tag_fields)
+                        let idx = s.info_idx
+                        let old_t = s.tracks[idx]
+                        let t = music_player.Track {
+                            title: title.clone(),
+                            artist: artist.clone(),
+                            album: album.clone(),
+                            genre: genre.clone(),
+                            year: year.clone(),
+                            track: track.clone(),
+                            disc: disc.clone(),
+                            fingerprint: "",
+                            lower: "",
+                            path: old_t.path.clone(),
+                            url: old_t.url.clone(),
+                            added_at: old_t.added_at,
+                            local: old_t.local,
+                        }
+                        let low = music_player.track_lower(t)
+                        s.tracks[idx] = music_player.Track { lower: low, ..t }
+                        s.info_open = false
+                        s.info_status = ""
+                        refresh(mut s)
+                        refresh_stats(mut s)
+                        if kind == 1i32 {
+                            s.status = "Saved tags for \"$title\"."
+                        } else {
+                            s.status = "Saved library info for \"$title\" (tag writing not supported for this format)."
+                        }
+                    }
+                }
+            }
+        }
+        .LocateInfo => {
+            if s.info_idx < s.tracks.len() {
+                let path = local_path(s.tracks[s.info_idx])
+                if path.len() > 0 {
+                    let c = std.sys.command("/usr/bin/open")
+                    std.sys.arg(mut c, "-R")
+                    std.sys.arg(mut c, path)
+                    let res: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(c)?) } catch { std.sys.IoError { .. } => Option.None }
+                    let ok = match res { .Some(o) => o.status is std.sys.Exit.Code { code: 0 }, .None => false }
+                    if !ok { s.info_status = "Could not open Finder at this path." }
+                }
+            }
+        }
+        .ToggleShowDupes => {
+            s.show_dupes = !s.show_dupes
+            save_flag("show-dupes.txt", s.show_dupes)
+            refresh(mut s)
+            if s.show_dupes {
+                s.status = "Showing duplicate songs (${s.duplicate_count} duplicate${if s.duplicate_count == 1 { "" } else { "s" }})."
+            } else {
+                s.status = "Hiding ${s.duplicate_count} duplicate track${if s.duplicate_count == 1 { "" } else { "s" }} from song lists."
             }
         }
         .SetThemeTab(tab) => { if tab < 4u64 { s.theme_tab = tab } }
@@ -4457,8 +5532,8 @@ fn shell(s: PlayerState, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let th: ui.tokens.Theme = if light_of(s, s.theme) { .Light } else { .Dark }
     sh.window_with(ui.app.MAIN, "So7o Music", ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size { w: 1120.0, h: 760.0 }
-            min: .Some(ui.app.Size { w: 360.0, h: 480.0 })
+            initial_size: ui.Size { w: 1120.0, h: 760.0 }
+            min: .Some(ui.Size { w: 360.0, h: 480.0 })
             close: .Ask
             visible: !s.menubar_hidden
         },
@@ -4482,6 +5557,34 @@ priv fn system_is_dark() -> bool needs { std.sys.Env, std.sys.Process } {
         .Some(o) => o.stdout.trim() == "Dark"
         .None => false
     }
+}
+
+/// Reads `version=` and `label=` from the bundle's release-variant.txt (if present),
+/// so the About view always reflects the build that is actually running.
+priv fn read_bundle_release() -> (str, str) needs { std.sys.Env, std.sys.Fs } {
+    let ver = ""
+    let label = ""
+    let argv0 = match std.os.argv0_bytes() { .Some(b) => b.into_str_lossy(), .None => "" }
+    let slash: u64 = 0
+    let has = false
+    for i in 0..argv0.len() {
+        if argv0.byte(i) == 47u8 { slash = i; has = true }
+    }
+    if !has { return (ver, label) }
+    let dir = argv0[0..slash].clone()
+    let file = "$dir/../Resources/release-variant.txt"
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(file)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    match text {
+        .Some(t) => {
+            for raw in t.lines() {
+                let line = raw.trim()
+                if line.starts_with("version=") { ver = line["version=".len()..].trim().clone() }
+                else if line.starts_with("label=") { label = line["label=".len()..].trim().clone() }
+            }
+        }
+        .None => {}
+    }
+    (ver, label)
 }
 
 /// Startup folder: `SO7O_MUSIC_DIR` (legacy `EARL_MUSIC_DIR`), else the last folder opened.
@@ -4724,8 +5827,15 @@ pub fn main() -> u8 {
             rand_wallpaper: load_flag("random-wallpaper.txt"),
             viz_on: load_flag("viz.txt"),
             viz_kind: load_num_flag("viz-kind.txt", 1u64),
+            viz_opacity: load_num_flag("viz-opacity.txt", 25u64).to_f32() / 100.0,
+            viz_enabled: load_num_flag("viz-enabled.txt", 15u64) & 0xFFFFFFu64,
+            viz_rand: load_flag("viz-rand.txt"),
+            show_dupes: load_flag("show-dupes.txt"),
         }
         let state = move mut_state
+        let (rel_ver, rel_label) = read_bundle_release()
+        if rel_ver.len() > 0 { state.app_version = rel_ver }
+        state.variant_label = rel_label
         ensure_loved_playlist(mut state)
         let h = Audio.create()
         defer Audio.destroy(h)
@@ -4758,6 +5868,28 @@ pub fn main() -> u8 {
                     let _ = win.post_event(2u32, 0u32, (w.to_f32() * 16.0).to_i32(), (h.to_f32() * 16.0).to_i32())
                 })
                 r.invalidate(ui.app.MAIN)
+            }
+            if state.anchor_window_pending && state.compact_mode && !state.menubar_hidden {
+                state.anchor_window_pending = false
+                if state.menubar_handle != 0i64 {
+                    let placed = Menubar.place_window(state.menubar_handle, 400.0, 720.0)
+                    if placed != 0i32 {
+                        let _ = r.with_window(ui.app.MAIN, |mut win| {
+                            let _ = win.post_event(2u32, 0u32, 6400i32, 11520i32)
+                        })
+                        r.invalidate(ui.app.MAIN)
+                    }
+                }
+            }
+            if state.full_place_pending && !state.compact_mode && !state.menubar_hidden {
+                state.full_place_pending = false
+                if state.menubar_handle != 0i64 {
+                    let _ = Menubar.center_window(state.menubar_handle, 1120.0, 760.0)
+                    let _ = r.with_window(ui.app.MAIN, |mut win| {
+                        let _ = win.post_event(2u32, 0u32, 17920i32, 12160i32)
+                    })
+                    r.invalidate(ui.app.MAIN)
+                }
             }
             let want = bg_want_key(state)
             if state.bg_dirty || want != state.bg_key {
@@ -4860,4 +5992,42 @@ test "reset checklist bit helpers" {
     assert !reset_has(s2, 0u64)
     assert viz_kind_label(0u64) == "Wave"
     assert viz_kind_label(3u64) == "VU meter"
+}
+
+
+test "visualization cycle respects enabled mask" {
+    let s = PlayerState { viz_enabled: 15u64 }
+    assert viz_enabled_count(s) == 4u64
+    assert viz_next_enabled(s, 0u64) == 1u64
+    assert viz_next_enabled(s, 3u64) == 0u64
+    let s2 = PlayerState { viz_enabled: (1u64 << 5u64) | (1u64 << 10u64) }
+    assert viz_enabled_count(s2) == 2u64
+    assert viz_next_enabled(s2, 5u64) == 10u64
+    assert viz_next_enabled(s2, 10u64) == 5u64
+    assert viz_pick_random_enabled(s2, 5u64) == 10u64
+    let s3 = PlayerState { viz_enabled: 0u64 }
+    assert viz_next_enabled(s3, 7u64) == 7u64
+}
+
+
+test "dedup key normalizes tags and falls back to filename" {
+    let t = music_player.Track { title: "  My Song ", artist: "Artist", album: "Album", path: "local:/m/a.mp3", url: "local:/m/a.mp3", lower: "", local: true }
+    assert dedup_key(t) == "my song|artist|album"
+    let u = music_player.Track { title: "", artist: "", album: "", path: "local:/m/My Song (1).mp3", url: "local:/m/My Song (1).mp3", lower: "", local: true }
+    assert dedup_key(u) == "file:my song (1).mp3"
+}
+
+
+test "dedup hides duplicate copies and prefers the current folder" {
+    let tracks: Vec<music_player.Track> = []
+    tracks.push(music_player.Track { title: "Song", artist: "Artist", album: "Album", path: "local:/old/sub/Song.mp3", url: "local:/old/sub/Song.mp3", lower: "", local: true })
+    tracks.push(music_player.Track { title: "Song", artist: "Artist", album: "Album", path: "local:/cur/Song.mp3", url: "local:/cur/Song.mp3", lower: "", local: true })
+    let s = PlayerState { tracks: move tracks, folder: "/cur", show_dupes: false }
+    assert dedup_duplicate_count(s) == 1u64
+    let idx: Vec<u64> = [0, 1]
+    let kept = dedup_indices(s, idx.view_of())
+    assert kept.len() == 1u64
+    assert kept[0] == 1u64
+    let g = groups_for_indices(s, kept.view_of(), 1u64)
+    assert g.len() == 1u64 && g[0].count == 1u64
 }

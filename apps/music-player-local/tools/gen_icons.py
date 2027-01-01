@@ -306,7 +306,17 @@ def main():
                 data.append(round(y, 2))
         const = "ICON_" + re.sub(r"[^A-Za-z0-9]", "_", name).upper()
         consts.append((const, data))
-        arms.append(f'        "{name}" => paint_data(mut c, {const}, size, ink)')
+        if name == "cassette-tape":
+            # Brand glyph: thinner stroke at small (label-sized) sizes so the face
+            # reads as a hairline next to text; 1.35 grid at display sizes.
+            arms.append(
+                f'        "{name}" => {{\n'
+                f'            let sw = if size < 24.0 {{ 0.9 }} else {{ 1.35 }}\n'
+                f'            paint_data_w(mut c, {const}, size, ink, sw)\n'
+                f'        }}'
+            )
+        else:
+            arms.append(f'        "{name}" => paint_data(mut c, {const}, size, ink)')
         if len(data) > 800:
             print(f"warn: {name} has {len(data)} floats")
     for const, data in consts:
@@ -350,7 +360,18 @@ def main():
         "",
         "priv fn paint_data(mut c: ui.canvas.Ctx, data: [f32], size: f32, ink: ui.Color) {",
         "    let k = size / 24.0",
-        "    let w = std.num.max(1.15, 2.0 * k)",
+        "    paint_strokes(mut c, data, size, ink, std.num.max(1.15, 2.0 * k))",
+        "}",
+        "",
+        "/// Paints a polyline icon with an explicit 24-grid stroke `sw` (no floor, so",
+        "/// brand marks can stay hairline at small sizes).",
+        "priv fn paint_data_w(mut c: ui.canvas.Ctx, data: [f32], size: f32, ink: ui.Color, sw: f32) {",
+        "    let k = size / 24.0",
+        "    paint_strokes(mut c, data, size, ink, std.num.max(0.7, sw * k))",
+        "}",
+        "",
+        "priv fn paint_strokes(mut c: ui.canvas.Ctx, data: [f32], size: f32, ink: ui.Color, w: f32) {",
+        "    let k = size / 24.0",
         "    let st = ui.canvas.StrokeStyle { width: w, ink, caps: ui.CAP_ROUND }",
         "    let i: u64 = 0",
         "    let n = data.len()",

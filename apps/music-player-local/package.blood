@@ -5,16 +5,18 @@
 /// `apps/music-player-core`.
 Package {
     name: "music-player-local"
-    version: "0.2.0"
+    version: "0.2.1"
     src: "src"
     entry: "music_player_local.main"
     caps: [.Fs, .Net, .Env, .Stdio, .Clock, .Random, .Scheduler, .Process]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.tokens", source: .Blood },
         Dep { name: "ui.app", source: .Blood, allow_ffi: true },
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true },
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
         Dep { name: "image", source: .Blood },
         Dep { name: "music-player-core", source: .Path { path: "../music-player-core" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
     ]

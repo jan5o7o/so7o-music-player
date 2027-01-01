@@ -1,0 +1,21 @@
+<!-- @license lucide-static v1.98.0 - ISC -->
+<svg
+  class="lucide lucide-cassette-tape"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="20" height="16" x="2" y="4" rx="2" />
+  <circle cx="8" cy="10" r="2" />
+  <circle cx="16" cy="10" r="2" />
+  <path d="M10 10h4" />
+  <path d="M13.5 14.5H16a1.5 1.5 0 0 1 1.5 1.5L18 19.5" />
+  <path d="M10.5 14.5H8a1.5 1.5 0 0 0-1.5 1.5L6 19.5" />
+  <path d="M10 17.5h4" />
+</svg>

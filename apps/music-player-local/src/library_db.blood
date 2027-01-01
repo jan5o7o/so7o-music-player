@@ -12,25 +12,28 @@ pub fn library_file() -> str needs { std.sys.Env } {
 }
 
 priv fn open_db(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs } {
-    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_rw(path)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_rw(path)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     let .Some(db) = opened else { return Option.None }
     let mut_db = move db
-    let schema = "CREATE TABLE IF NOT EXISTS tracks(path TEXT PRIMARY KEY, folder TEXT, title TEXT, artist TEXT, album TEXT, genre TEXT, year TEXT, track TEXT, disc TEXT, added_at INTEGER DEFAULT 0)"
-    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec(schema)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let schema = "CREATE TABLE IF NOT EXISTS tracks(path TEXT PRIMARY KEY, folder TEXT, title TEXT, artist TEXT, album TEXT, genre TEXT, year TEXT, track TEXT, disc TEXT, added_at INTEGER DEFAULT 0, fingerprint TEXT DEFAULT '')"
+    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec(schema)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     // Migrate databases created before track/disc columns existed.
     let alter_track = "ALTER TABLE tracks ADD COLUMN track TEXT DEFAULT ''"
-    let activate = try { let _ = mut_db.exec(alter_track)?; true } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => false }
+    let activate = try { let _ = mut_db.exec(alter_track)?; true } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false }
     let _ = activate
     let alter_disc = "ALTER TABLE tracks ADD COLUMN disc TEXT DEFAULT ''"
-    let activate2 = try { let _ = mut_db.exec(alter_disc)?; true } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => false }
+    let activate2 = try { let _ = mut_db.exec(alter_disc)?; true } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false }
     let _ = activate2
     let alter_added = "ALTER TABLE tracks ADD COLUMN added_at INTEGER DEFAULT 0"
-    let activate3 = try { let _ = mut_db.exec(alter_added)?; true } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => false }
+    let activate3 = try { let _ = mut_db.exec(alter_added)?; true } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false }
     let _ = activate3
+    let alter_fp = "ALTER TABLE tracks ADD COLUMN fingerprint TEXT DEFAULT ''"
+    let activate4 = try { let _ = mut_db.exec(alter_fp)?; true } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false }
+    let _ = activate4
     let folders_sql = "CREATE TABLE IF NOT EXISTS folders(folder TEXT PRIMARY KEY)"
-    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec(folders_sql)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec(folders_sql)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     let plays_sql = "CREATE TABLE IF NOT EXISTS play_stats(path TEXT PRIMARY KEY, title TEXT, artist TEXT, album TEXT, plays INTEGER DEFAULT 0, listened_ms INTEGER DEFAULT 0, last_played INTEGER DEFAULT 0)"
-    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec(plays_sql)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec(plays_sql)?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     Option.Some(mut_db)
 }
 
@@ -44,11 +47,11 @@ pub fn save_folder_at(path: str, folder: str, tracks: [music_player.Track], now_
     let .Some(db) = opened else { return }
     let mut_db = move db
     defer bsqlite.Database.close(move mut_db)
-    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec("BEGIN")?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec("BEGIN")?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     // Paths that were already indexed for this folder (rows removed from disk later are
     // pruned after the upserts; existing rows keep their original added_at).
     let old_paths: Vec<str> = []
-    let old_got: Option<bsqlite.RowSet> = try { Option.Some(mut_db.query_params("SELECT path FROM tracks WHERE folder = ?", [bsqlite.OwnedVal.Text(std.bytes.of_str(folder))])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let old_got: Option<bsqlite.RowSet> = try { Option.Some(mut_db.query_params("SELECT path FROM tracks WHERE folder = ?", [bsqlite.OwnedVal.Text(std.bytes.of_str(folder))])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     match old_got {
         .Some(rs) => {
             for r in 0..rs.len() {
@@ -64,7 +67,7 @@ pub fn save_folder_at(path: str, folder: str, tracks: [music_player.Track], now_
         if abs.len() == 0 { continue }
         seen.push(abs.clone())
         let _: Option<i64> = try { Option.Some(mut_db.exec_params(
-            "INSERT OR IGNORE INTO tracks(path, folder, title, artist, album, genre, year, track, disc, added_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO tracks(path, folder, title, artist, album, genre, year, track, disc, added_at, fingerprint) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 bsqlite.OwnedVal.Text(std.bytes.of_str(abs)),
                 bsqlite.OwnedVal.Text(std.bytes.of_str(folder)),
@@ -76,9 +79,10 @@ pub fn save_folder_at(path: str, folder: str, tracks: [music_player.Track], now_
                 bsqlite.OwnedVal.Text(std.bytes.of_str(t.track)),
                 bsqlite.OwnedVal.Text(std.bytes.of_str(t.disc)),
                 bsqlite.OwnedVal.Int(now_secs),
-            ])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+                bsqlite.OwnedVal.Text(std.bytes.of_str(t.fingerprint)),
+            ])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
         let _: Option<i64> = try { Option.Some(mut_db.exec_params(
-            "UPDATE tracks SET folder = ?, title = ?, artist = ?, album = ?, genre = ?, year = ?, track = ?, disc = ?, added_at = CASE WHEN added_at = 0 THEN ? ELSE added_at END WHERE path = ?",
+            "UPDATE tracks SET folder = ?, title = ?, artist = ?, album = ?, genre = ?, year = ?, track = ?, disc = ?, fingerprint = ?, added_at = CASE WHEN added_at = 0 THEN ? ELSE added_at END WHERE path = ?",
             [
                 bsqlite.OwnedVal.Text(std.bytes.of_str(folder)),
                 bsqlite.OwnedVal.Text(std.bytes.of_str(t.title)),
@@ -88,19 +92,42 @@ pub fn save_folder_at(path: str, folder: str, tracks: [music_player.Track], now_
                 bsqlite.OwnedVal.Text(std.bytes.of_str(t.year)),
                 bsqlite.OwnedVal.Text(std.bytes.of_str(t.track)),
                 bsqlite.OwnedVal.Text(std.bytes.of_str(t.disc)),
+                bsqlite.OwnedVal.Text(std.bytes.of_str(t.fingerprint)),
                 bsqlite.OwnedVal.Int(now_secs),
                 bsqlite.OwnedVal.Text(std.bytes.of_str(abs)),
-            ])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+            ])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     }
     for old in old_paths {
         let present = false
         for cur in seen { if cur == old { present = true } }
         if !present {
-            let _: Option<i64> = try { Option.Some(mut_db.exec_params("DELETE FROM tracks WHERE path = ?", [bsqlite.OwnedVal.Text(std.bytes.of_str(old))])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+            let _: Option<i64> = try { Option.Some(mut_db.exec_params("DELETE FROM tracks WHERE path = ?", [bsqlite.OwnedVal.Text(std.bytes.of_str(old))])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
         }
     }
-    let _: Option<i64> = try { Option.Some(mut_db.exec_params("INSERT OR REPLACE INTO folders(folder) VALUES(?)", [bsqlite.OwnedVal.Text(std.bytes.of_str(folder))])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
-    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec("COMMIT")?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let _: Option<i64> = try { Option.Some(mut_db.exec_params("INSERT OR REPLACE INTO folders(folder) VALUES(?)", [bsqlite.OwnedVal.Text(std.bytes.of_str(folder))])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
+    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec("COMMIT")?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
+}
+
+/// Updates the editable tag fields of one indexed track (Song info → Save).
+pub fn update_track_meta(path: str, f: TagFields) needs { std.sys.Env, std.sys.Fs } {
+    let file = library_file()
+    if file.len() == 0 || path.len() == 0 { return }
+    let opened = open_db(file)
+    let .Some(db) = opened else { return }
+    let mut_db = move db
+    defer bsqlite.Database.close(move mut_db)
+    let _: Option<i64> = try { Option.Some(mut_db.exec_params(
+        "UPDATE tracks SET title = ?, artist = ?, album = ?, genre = ?, year = ?, track = ?, disc = ?, fingerprint = '' WHERE path = ?",
+        [
+            bsqlite.OwnedVal.Text(std.bytes.of_str(f.title)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(f.artist)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(f.album)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(f.genre)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(f.year)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(f.track)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(f.disc)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(path)),
+        ])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
 }
 
 /// Loads the whole cached library from `path`, ordered by title.
@@ -110,7 +137,7 @@ pub fn load_library_at(path: str) -> Vec<music_player.Track> needs { std.sys.Fs 
     let .Some(db) = opened else { return out }
     let mut_db = move db
     defer bsqlite.Database.close(move mut_db)
-    let got: Option<bsqlite.RowSet> = try { Option.Some(mut_db.query_params("SELECT path, title, artist, album, genre, year, track, disc, added_at FROM tracks", [])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let got: Option<bsqlite.RowSet> = try { Option.Some(mut_db.query_params("SELECT path, title, artist, album, genre, year, track, disc, added_at, fingerprint FROM tracks", [])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     let .Some(rs) = got else { return out }
     for r in 0..rs.len() {
         let abs = match rs.cell(r, 0) { .Some(v) => v.as_str() ?? "", .None => "" }
@@ -123,7 +150,9 @@ pub fn load_library_at(path: str) -> Vec<music_player.Track> needs { std.sys.Fs 
         let track = match rs.cell(r, 6) { .Some(v) => v.as_str() ?? "", .None => "" }
         let disc = match rs.cell(r, 7) { .Some(v) => v.as_str() ?? "", .None => "" }
         let added = match rs.cell(r, 8) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        let fp = match rs.cell(r, 9) { .Some(v) => v.as_str() ?? "", .None => "" }
         let t = music_player.Track {
+            fingerprint: fp.clone(),
             track: track.clone(),
             disc: disc.clone(),
             added_at: added,
@@ -180,7 +209,7 @@ pub fn folder_stats() -> Vec<FolderStat> needs { std.sys.Env, std.sys.Fs } {
     let .Some(db) = opened else { return out }
     let mut_db = move db
     defer bsqlite.Database.close(move mut_db)
-    let got: Option<bsqlite.RowSet> = try { Option.Some(mut_db.query_params("SELECT folder, COUNT(*) FROM tracks GROUP BY folder ORDER BY lower(folder)", [])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let got: Option<bsqlite.RowSet> = try { Option.Some(mut_db.query_params("SELECT folder, COUNT(*) FROM tracks GROUP BY folder ORDER BY lower(folder)", [])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     let .Some(rs) = got else { return out }
     for r in 0..rs.len() {
         let folder = match rs.cell(r, 0) { .Some(v) => v.as_str() ?? "", .None => "" }
@@ -246,7 +275,7 @@ pub fn record_play(path: str, now_secs: i64, title: str, artist: str, album: str
             bsqlite.OwnedVal.Text(std.bytes.of_str(title)),
             bsqlite.OwnedVal.Text(std.bytes.of_str(artist)),
             bsqlite.OwnedVal.Text(std.bytes.of_str(album)),
-        ])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+        ])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     let _: Option<i64> = try { Option.Some(mut_db.exec_params(
         "UPDATE play_stats SET plays = plays + 1, last_played = ?, title = ?, artist = ?, album = ? WHERE path = ?",
         [
@@ -255,7 +284,7 @@ pub fn record_play(path: str, now_secs: i64, title: str, artist: str, album: str
             bsqlite.OwnedVal.Text(std.bytes.of_str(artist)),
             bsqlite.OwnedVal.Text(std.bytes.of_str(album)),
             bsqlite.OwnedVal.Text(std.bytes.of_str(path)),
-        ])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+        ])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
 }
 
 /// Adds listened milliseconds to a track's aggregate listening time.
@@ -271,13 +300,13 @@ pub fn add_listened(path: str, ms: u64) needs { std.sys.Env, std.sys.Fs } {
     // so create the stats row on first listen if it does not exist yet.
     let _: Option<i64> = try { Option.Some(mut_db.exec_params(
         "INSERT OR IGNORE INTO play_stats(path, title, artist, album, plays, listened_ms, last_played) VALUES(?, '', '', '', 0, 0, 0)",
-        [bsqlite.OwnedVal.Text(std.bytes.of_str(path))])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+        [bsqlite.OwnedVal.Text(std.bytes.of_str(path))])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     let _: Option<i64> = try { Option.Some(mut_db.exec_params(
         "UPDATE play_stats SET listened_ms = listened_ms + ? WHERE path = ?",
         [
             bsqlite.OwnedVal.Int(ms.to_i64()),
             bsqlite.OwnedVal.Text(std.bytes.of_str(path)),
-        ])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+        ])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
 }
 
 /// Deletes all playback statistics rows (Settings → Reset → Stats).
@@ -288,7 +317,7 @@ pub fn clear_play_stats() needs { std.sys.Env, std.sys.Fs } {
     let .Some(db) = opened else { return }
     let mut_db = move db
     defer bsqlite.Database.close(move mut_db)
-    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec("DELETE FROM play_stats")?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec("DELETE FROM play_stats")?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
 }
 
 /// Deletes the indexed track/folder library rows while keeping play statistics.
@@ -299,8 +328,8 @@ pub fn clear_library() needs { std.sys.Env, std.sys.Fs } {
     let .Some(db) = opened else { return }
     let mut_db = move db
     defer bsqlite.Database.close(move mut_db)
-    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec("DELETE FROM tracks")?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
-    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec("DELETE FROM folders")?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec("DELETE FROM tracks")?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
+    let _: Option<bsqlite.Outcome> = try { Option.Some(mut_db.exec("DELETE FROM folders")?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
 }
 
 /// All tracked play statistics, most played first.
@@ -312,7 +341,7 @@ pub fn load_play_stats() -> Vec<PlayStat> needs { std.sys.Env, std.sys.Fs } {
     let .Some(db) = opened else { return out }
     let mut_db = move db
     defer bsqlite.Database.close(move mut_db)
-    let got: Option<bsqlite.RowSet> = try { Option.Some(mut_db.query_params("SELECT path, title, artist, album, plays, listened_ms, last_played FROM play_stats ORDER BY plays DESC, last_played DESC", [])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Option.None }
+    let got: Option<bsqlite.RowSet> = try { Option.Some(mut_db.query_params("SELECT path, title, artist, album, plays, listened_ms, last_played FROM play_stats ORDER BY plays DESC, last_played DESC", [])?) } catch { bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Option.None }
     let .Some(rs) = got else { return out }
     for r in 0..rs.len() {
         let path = match rs.cell(r, 0) { .Some(v) => v.as_str() ?? "", .None => "" }

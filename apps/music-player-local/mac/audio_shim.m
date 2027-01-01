@@ -240,6 +240,9 @@ static _Atomic int32_t g_menubar_event = 0;
     NSMenuItem *full = [[NSMenuItem alloc] initWithTitle:@"Show Full View" action:@selector(doFull:) keyEquivalent:@""];
     full.target = self;
     [menu addItem:full];
+    NSMenuItem *hide = [[NSMenuItem alloc] initWithTitle:@"Hide Window" action:@selector(doHide:) keyEquivalent:@"h"];
+    hide.target = self;
+    [menu addItem:hide];
     [menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"Quit So7o Music" action:@selector(doQuit:) keyEquivalent:@"q"];
     quit.target = self;
@@ -250,7 +253,47 @@ static _Atomic int32_t g_menubar_event = 0;
 - (void)doCompact:(id)sender { atomic_store(&g_menubar_event, 6); }
 - (void)doFull:(id)sender { atomic_store(&g_menubar_event, 7); }
 - (void)doQuit:(id)sender { atomic_store(&g_menubar_event, 8); }
+- (void)doHide:(id)sender { atomic_store(&g_menubar_event, 9); }
 @end
+
+// Menu-bar template icon: the Lucide cassette-tape glyph (ISC), drawn monochrome
+// so macOS tints it for light/dark menu bars.
+static NSImage *blood_menubar_image(void) {
+    NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(18.0, 18.0)];
+    [img lockFocus];
+    [[NSColor blackColor] setStroke];
+    NSBezierPath *p = [NSBezierPath bezierPath];
+    p.lineWidth = 0.7;
+    p.lineCapStyle = NSLineCapStyleRound;
+    p.lineJoinStyle = NSLineJoinStyleRound;
+    // 24x24 viewBox mapped to 18x18 with a bottom-left origin (0.75 scale,
+    // y_shim = 18 - 0.75*y_svg): cassette tape as a John Lennon face
+    // (round glasses, handlebar mustache with centre gap, beard).
+    [p appendBezierPathWithRoundedRect:NSMakeRect(1.5, 3.0, 15.0, 12.0) xRadius:1.5 yRadius:1.5];
+    // round glasses
+    [p appendBezierPathWithOvalInRect:NSMakeRect(4.5, 9.0, 3.0, 3.0)];
+    [p appendBezierPathWithOvalInRect:NSMakeRect(10.5, 9.0, 3.0, 3.0)];
+    [p moveToPoint:NSMakePoint(7.5, 10.5)];
+    [p lineToPoint:NSMakePoint(10.5, 10.5)];
+    // mouth (M10 17.5h4)
+    [p moveToPoint:NSMakePoint(7.5, 4.875)];
+    [p lineToPoint:NSMakePoint(10.5, 4.875)];
+    // right handlebar half: M13.5 14.5H16 a1.5 1.5 0 0 1 1.5 1.5 L18 19.5
+    [p moveToPoint:NSMakePoint(10.125, 7.125)];
+    [p lineToPoint:NSMakePoint(12.0, 7.125)];
+    [p curveToPoint:NSMakePoint(13.125, 6.0) controlPoint1:NSMakePoint(12.62132, 7.125) controlPoint2:NSMakePoint(13.125, 6.62132)];
+    [p lineToPoint:NSMakePoint(13.5, 3.375)];
+    // left handlebar half: M10.5 14.5H8 a1.5 1.5 0 0 0 -1.5 1.5 L6 19.5
+    [p moveToPoint:NSMakePoint(7.875, 7.125)];
+    [p lineToPoint:NSMakePoint(6.0, 7.125)];
+    [p curveToPoint:NSMakePoint(4.875, 6.0) controlPoint1:NSMakePoint(5.37868, 7.125) controlPoint2:NSMakePoint(4.875, 6.62132)];
+    [p lineToPoint:NSMakePoint(4.5, 3.375)];
+    [p stroke];
+    [img unlockFocus];
+    img.template = YES;
+    [img setSize:NSMakeSize(18.0, 18.0)];
+    return img;
+}
 
 int64_t blood_menubar_create(void) {
     if (g_menubar) return (int64_t)(uintptr_t)(__bridge void *)g_menubar;
@@ -259,14 +302,8 @@ int64_t blood_menubar_create(void) {
     NSStatusItem *item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     mb.item = item;
     NSStatusBarButton *button = item.button;
-    if (@available(macOS 11.0, *)) {
-        NSImage *img = [NSImage imageWithSystemSymbolName:@"music.note" accessibilityDescription:@"So7o Music"];
-        img.template = YES;
-        button.image = img;
-        button.imagePosition = NSImageOnly;
-    } else {
-        button.title = @"\u266a";
-    }
+    button.image = blood_menubar_image();
+    button.imagePosition = NSImageOnly;
     button.toolTip = @"So7o Music";
     button.target = mb;
     button.action = @selector(fire:);
@@ -285,4 +322,55 @@ void blood_menubar_destroy(int64_t h) {
 int32_t blood_menubar_take_event(int64_t h) {
     (void)h;
     return atomic_exchange(&g_menubar_event, 0);
+}
+
+static NSWindow *blood_app_main_window(void) {
+    for (NSWindow *w in NSApp.windows) {
+        NSString *cls = NSStringFromClass([w class]);
+        if ([cls containsString:@"StatusBar"]) continue;
+        if (!w.contentView) continue;
+        if ((w.styleMask & NSWindowStyleMaskTitled) != 0) return w;
+    }
+    return nil;
+}
+int32_t blood_menubar_place_window(int64_t h, double width, double height) {
+    (void)h;
+    if (!g_menubar || !g_menubar.item.button.window) return 0;
+    NSWindow *win = blood_app_main_window();
+    if (!win) return 0;
+    NSWindow *bar_win = g_menubar.item.button.window;
+    NSScreen *screen = bar_win.screen ? bar_win.screen : NSScreen.mainScreen;
+    if (!screen) return 0;
+    NSRect vf = screen.visibleFrame;
+    NSRect bar = bar_win.frame;
+    double hh = height;
+    if (hh > vf.size.height - 12.0) hh = vf.size.height - 12.0;
+    if (hh < 320.0) hh = 320.0;
+    double top = vf.origin.y + vf.size.height - 4.0;
+    double x = bar.origin.x + bar.size.width * 0.5 - width * 0.5;
+    double min_x = vf.origin.x + 8.0;
+    double max_x = vf.origin.x + vf.size.width - width - 8.0;
+    if (max_x < min_x) max_x = min_x;
+    if (x > max_x) x = max_x;
+    if (x < min_x) x = min_x;
+    double y = top - hh;
+    if (y < vf.origin.y + 6.0) y = vf.origin.y + 6.0;
+    NSRect frame = NSMakeRect(x, y, width, hh);
+    [win setFrame:frame display:YES];
+    return 1;
+}
+
+int32_t blood_menubar_center_window(int64_t h, double width, double height) {
+    (void)h;
+    NSWindow *win = blood_app_main_window();
+    if (!win) return 0;
+    NSScreen *screen = win.screen ? win.screen : NSScreen.mainScreen;
+    if (!screen) return 0;
+    NSRect vf = screen.visibleFrame;
+    double hh = height;
+    if (hh > vf.size.height - 8.0) hh = vf.size.height - 8.0;
+    double x = vf.origin.x + (vf.size.width - width) * 0.5;
+    double y = vf.origin.y + (vf.size.height - hh) * 0.5;
+    [win setFrame:NSMakeRect(x, y, width, hh) display:YES];
+    return 1;
 }
